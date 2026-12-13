@@ -17,35 +17,41 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.set("trust proxy", true);
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2kb" }));
-  const log = (event, details = {}) => {
-    const label = event.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-    if (event === "search_started") {
-      console.log(`[Search Started] ${details.query}`);
-      return;
-    }
-    if (event === "search_found" || event === "search_not_found") {
-      console.log(event === "search_found"
-        ? `[Search Found] ${details.count} tracks for "${details.query}"`
-        : `[Search Not Found] "${details.query}"`);
-      for (const [i, track] of (details.tracks || []).entries()) {
-        console.log(`  ${i + 1}. ${track.title || "Unknown title"} — ${track.artist || "Unknown artist"} · ${formatBytes(track.size || 0)}`);
-      }
-      if ((details.count || 0) > (details.tracks || []).length) {
-        console.log(`  …and ${details.count - details.tracks.length} more`);
-      }
-      return;
-    }
-    if (event === "playback_started") {
-      console.log(`[Streaming] ${details.title || "Unknown title"} — ${details.artist || "Unknown artist"} · ${formatBytes(details.size || 0)}`);
-      return;
-    }
-    if (event === "playback_completed" || event === "playback_interrupted") {
-      console.log(`[${event === "playback_completed" ? "Stream Completed" : "Stream Interrupted"}] ${details.title || "Unknown title"} — ${details.artist || "Unknown artist"} · Sent ${formatBytes(details.bytesSent || 0)}`);
-      return;
-    }
-    const parts = Object.entries(details).filter(([, value]) => value !== undefined && value !== null)
-      .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : value}`);
-    console.log(`[${label}]${parts.length ? " " + parts.join(" · ") : ""}`);
+  const EVENT_LABELS = {
+    search_started: "Search Started",
+    search_found: "Search Found",
+    search_not_found: "Search Not Found",
+    search_error: "Search Failed",
+    playback_started: "Streaming",
+    playback_completed: "Stream Completed",
+    playback_interrupted: "Stream Interrupted",
+    playback_rejected: "Stream Rejected",
+    playback_not_found: "Track Not Found",
+    playback_head_checked: "Stream Probe",
+    playback_error: "Stream Failed",
+    stream_info_requested: "Stream Ready",
+    stream_info_not_found: "Stream Track Missing",
+    channel_management_result: "Channel Manager",
+    channel_add_failed: "Channel Add Failed",
+  };
+  const log = (event, details = {}, error = false) => {
+    const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\\b\\w/g, (ch) => ch.toUpperCase());
+    const track = [details.title, details.artist].filter(Boolean).join(" — ");
+    const parts = [];
+    if (track) parts.push(track);
+    if (details.query) parts.push(`query "${details.query}"`);
+    if (details.count !== undefined) parts.push(`${Number(details.count).toLocaleString()} tracks`);
+    if (details.size !== undefined) parts.push(formatBytes(details.size));
+    if (details.bytesSent !== undefined) parts.push(`sent ${formatBytes(details.bytesSent)}`);
+    if (details.expectedBytes !== undefined) parts.push(`expected ${formatBytes(details.expectedBytes)}`);
+    if (details.range) parts.push(`range ${details.range}`);
+    if (details.method && details.method !== "GET") parts.push(details.method);
+    if (details.reason) parts.push(String(details.reason));
+    if (details.added !== undefined) parts.push(details.added ? "added" : "already configured");
+    if (details.ref) parts.push(String(details.ref));
+    if (details.error) parts.push(String(details.error));
+    const line = `[${label}]${parts.length ? " · " + parts.join(" · ") : ""}`;
+    (error ? console.error : console.log)(line);
   };
 
   const base = (req) =>
@@ -55,6 +61,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   // source) rather than answering with an empty result that BitChord would cache for 10 minutes.
   const waitReady = async (res) => {
     if (source.ready || (await source.waitReady?.(8000))) return true;
+    log("service_not_ready", { reason: "Telegram is still connecting" });
     res.set("Retry-After", "10").status(503).json({ error: "starting" });
     return false;
   };
@@ -69,10 +76,11 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) { log("playback_rejected", { trackId: id, reason: "invalid_or_expired_signature" }); return notFound(res); }
     const rec = await source.get(id).catch(() => null);
     if (!rec) { log("playback_not_found", { trackId: id }); return notFound(res); }
-    log("playback_started", { trackId: id, title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
+    log("playback_started", { title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
 
     const range = parseRange(req.headers.range, rec.size);
     if (range === "invalid") {
+      log("playback_rejected", { title: rec.title, artist: rec.artist, reason: "invalid byte range" });
       res.set("Content-Range", `bytes */${rec.size}`);
       return res.status(416).end();
     }
@@ -86,22 +94,30 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       "Cache-Control": "private, no-store",
     });
     if (range) res.set("Content-Range", `bytes ${start}-${end}/${rec.size}`);
-    if (req.method === "HEAD") { log("playback_head_checked", { trackId: id, title: rec.title, bytes: end - start + 1 }); return res.end(); }
+    if (req.method === "HEAD") { log("playback_head_checked", { title: rec.title, artist: rec.artist, size: end - start + 1 }); return res.end(); }
 
     let closed = false;
     let bytesSent = 0;
-    res.on("close", () => (closed = true));
+    let lastProgress = 0;
+    const expectedBytes = end - start + 1;
+    res.on("close", () => { if (!res.writableFinished) closed = true; });
     try {
       for await (const chunk of source.stream(id, start, end)) {
         if (closed) break;
         bytesSent += chunk.length;
+        const percent = Math.min(100, Math.floor((bytesSent / expectedBytes) * 100));
+        if (percent >= lastProgress + 10 || percent === 100) {
+          lastProgress = percent;
+          console.log(`[Stream Progress] ${String(percent).padStart(3, " ")}% · ${formatBytes(Math.min(bytesSent, expectedBytes))} / ${formatBytes(expectedBytes)} · ${rec.title || "Unknown title"}`);
+        }
         if (!res.write(chunk)) await new Promise((r) => res.once("drain", r).once("close", r));
       }
     } catch (e) {
-      log("playback_error", { trackId: id, title: rec.title, bytesSent, error: e.message });
+      log("playback_error", { title: rec.title, artist: rec.artist, bytesSent, error: e.message }, true);
       if (!res.headersSent) return res.status(502).end();
     }
-    log(closed ? "playback_interrupted" : "playback_completed", { trackId: id, title: rec.title, artist: rec.artist, bytesSent, expectedBytes: end - start + 1 });
+    const interrupted = closed || bytesSent < expectedBytes;
+    log(interrupted ? "playback_interrupted" : "playback_completed", { title: rec.title, artist: rec.artist, bytesSent, expectedBytes });
     res.end();
   };
   app.get("/media/:id", media);
@@ -146,7 +162,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
         }),
       });
     } catch (e) {
-      log("search_error", { query: q, error: e.message });
+      log("search_error", { query: q, error: e.message }, true);
       res.status(502).json({ tracks: [], error: "telegram unavailable" });
     }
   };
@@ -154,8 +170,8 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const streamInfo = async (req, res) => {
     if (!(await waitReady(res))) return;
     const rec = await source.get(req.params.id).catch(() => null);
-    if (!rec) { log("stream_info_not_found", { trackId: req.params.id }); return notFound(res); }
-    log("stream_info_requested", { trackId: rec.id, title: rec.title, artist: rec.artist, size: rec.size });
+    if (!rec) { log("stream_info_not_found", { reason: "track is not in the index" }); return notFound(res); }
+    log("stream_info_requested", { title: rec.title, artist: rec.artist, size: rec.size });
     const f = formatInfo(rec.fileName, rec.mime);
     const bitrate = rec.duration ? Math.round((rec.size * 8) / rec.duration) : undefined;
     const url = `${base(req)}/media/${encodeURIComponent(rec.id)}?${signedQuery(mediaSecret, rec.id)}`;
@@ -179,7 +195,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       const channel = String(req.body?.channel || "").trim();
       if (!channel || channel.length > 200) return res.status(400).json({ error: "Enter a channel ID, @username, or t.me link (max 200 characters)." });
       try { const result = await source.addChannel(channel); log("channel_management_result", result); res.status(result.added ? 201 : 200).json(result); }
-      catch (e) { log("channel_add_failed", { channel, error: e.message }); res.status(400).json({ error: e.message }); }
+      catch (e) { log("channel_add_failed", { ref: channel, error: e.message }, true); res.status(400).json({ error: e.message }); }
     });
     // Private mode: everything under the secret path segment.
     app.get("/:secret/manifest.json", guard, manifest);

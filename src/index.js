@@ -45,7 +45,7 @@ const port = Number(process.env.PORT || 8787);
 // Listen first so Render's health check passes while Telegram connects.
 app.listen(port, () => console.log(`[HTTP Ready] Listening on port ${port}${openAccess ? " · open access" : ""}`));
 source.start().then(() => {
-  console.log("[Ready] Telegram music source initialized");
+  console.log("[Addon Ready] Telegram music source initialized");
   const host = publicUrl || "https://<your-service>.onrender.com";
-  console.log(`[ADDON] BitChord manifest: ${host}${openAccess ? "" : "/<ADDON_SECRET>"}/manifest.json`);
+  console.log(`[Addon] BitChord manifest: ${host}${openAccess ? "" : "/<ADDON_SECRET>"}/manifest.json`);
 }).catch((e) => { console.error("[Startup Failed]", e.message); process.exit(1); });

@@ -14,6 +14,7 @@ export class TelegramSource {
     this.msgCache = new Map(); // id -> {msg, at}
     this.liveCache = new Map(); // normalized query -> {ids, at}
     this.ready = false;
+    this.indexedOnce = false; // true after the first full index pass, so the song count is trustworthy
     this.readyPromise = new Promise((r) => (this._resolveReady = r));
   }
 
@@ -102,6 +103,7 @@ export class TelegramSource {
       }
       console.log(`indexed ${peerId}: +${n} (total ${this.records.size})`);
     }
+    this.indexedOnce = true;
   }
 
   searchLocal(q) {

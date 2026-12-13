@@ -15,9 +15,10 @@ await client.start({
   password: () => rl.question("2FA password (if any): "),
   onError: (e) => console.error("[Login Error]", e.message),
 });
+const session = client.session.save();
 await client.disconnect();
 console.log("[Login Complete] Telegram session created.");
 console.log("[Security] Keep the session value private; it grants access to your Telegram account.");
 rl.close();
-console.log("\nTG_SESSION=" + client.session.save() + "\n");
+console.log("\nTG_SESSION=" + session + "\n");
 process.exit(0);

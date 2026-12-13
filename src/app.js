@@ -35,7 +35,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     channel_add_failed: "Channel Add Failed",
   };
   const log = (event, details = {}, error = false) => {
-    const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\\b\\w/g, (ch) => ch.toUpperCase());
+    const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
     const track = [details.title, details.artist].filter(Boolean).join(" — ");
     const parts = [];
     if (track) parts.push(track);

@@ -1,14 +1,20 @@
 import { TelegramClient, Api, utils } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import bigInt from "big-integer";
+import fs from "node:fs";
+import path from "node:path";
 import { tokens, normalize, parseFileName } from "./util.js";
 
 const REQ = 256 * 1024; // multiple of 4096 and a divisor of 1 MiB, as upload.getFile requires
+const MIMES = new Map(); // intern repeated mime strings: saves memory across 200k records
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 
 export class TelegramSource {
-  constructor({ apiId, apiHash, session, channels, indexLimit = 5000, refreshMinutes = 30 }) {
-    this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes };
+  constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
+    // indexLimit 0 = no cap. dataDir (optional, needs a persistent disk) caches the index across restarts.
+    this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
+    this.maxId = new Map(); // peerId -> newest message id already indexed (for incremental refresh)
+    this.indexing = false;
     this.records = new Map(); // id -> record
     this.peers = new Map(); // peerId -> input entity
     this.msgCache = new Map(); // id -> {msg, at}
@@ -49,6 +55,7 @@ export class TelegramSource {
       }
     }
     if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS (run `npm run channels`).");
+    this.loadCache();
     this.ready = true;
     this._resolveReady();
     this.indexAll().catch((e) => console.error("index error", e.message));
@@ -73,7 +80,8 @@ export class TelegramSource {
     if (!doc || doc.className === "DocumentEmpty") return null;
     const audio = doc.attributes?.find((a) => a instanceof Api.DocumentAttributeAudio);
     const fileName = doc.attributes?.find((a) => a instanceof Api.DocumentAttributeFilename)?.fileName || "";
-    const mime = doc.mimeType || "";
+    const rawMime = doc.mimeType || "";
+    const mime = MIMES.get(rawMime) ?? (MIMES.set(rawMime, rawMime), rawMime);
     if (audio?.voice) return null;
     if (!audio && !/^audio\//.test(mime) && !AUDIO_EXT.test(fileName)) return null;
     const parsed = parseFileName(fileName);
@@ -91,19 +99,67 @@ export class TelegramSource {
     };
   }
 
-  async indexAll() {
-    const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
-    for (const [peerId, entity] of this.peers) {
-      let n = 0;
-      for (const filter of filters) {
-        for await (const msg of this.client.iterMessages(entity, { filter, limit: this.cfg.indexLimit })) {
-          const rec = this.toRecord(msg, peerId);
-          if (rec && !this.records.has(rec.id)) { this.records.set(rec.id, rec); n++; }
-        }
-      }
-      console.log(`indexed ${peerId}: +${n} (total ${this.records.size})`);
+  get cacheFile() {
+    return this.cfg.dataDir ? path.join(this.cfg.dataDir, "index-v1.json") : "";
+  }
+
+  loadCache() {
+    if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
+    try {
+      const j = JSON.parse(fs.readFileSync(this.cacheFile, "utf8"));
+      for (const r of j.records) if (this.peers.has(r.peerId)) this.records.set(r.id, r);
+      for (const [k, v] of Object.entries(j.maxId || {})) if (this.peers.has(k)) this.maxId.set(k, v);
+      this.indexedOnce = this.records.size > 0;
+      console.log(`loaded index cache: ${this.records.size} songs`);
+    } catch (e) {
+      console.error("index cache unreadable, rebuilding:", e.message);
     }
-    this.indexedOnce = true;
+  }
+
+  saveCache() {
+    if (!this.cacheFile) return;
+    try {
+      fs.mkdirSync(this.cfg.dataDir, { recursive: true });
+      const tmp = this.cacheFile + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify({ records: [...this.records.values()], maxId: Object.fromEntries(this.maxId) }));
+      fs.renameSync(tmp, this.cacheFile);
+    } catch (e) {
+      console.error("could not save index cache:", e.message);
+    }
+  }
+
+  /**
+   * First pass reads the whole channel (newest first). Later passes only fetch messages newer than the
+   * newest one already indexed (minId), so refreshing a 200,000-song channel stays cheap.
+   */
+  async indexAll() {
+    if (this.indexing) return;
+    this.indexing = true;
+    try {
+      const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
+      const limit = this.cfg.indexLimit > 0 ? this.cfg.indexLimit : undefined;
+      for (const [peerId, entity] of this.peers) {
+        const minId = this.maxId.get(peerId) || 0;
+        let newest = minId;
+        let n = 0;
+        for (const filter of filters) {
+          for await (const msg of this.client.iterMessages(entity, { filter, limit, minId, waitTime: 0.4 })) {
+            if (msg.id > newest) newest = msg.id;
+            const rec = this.toRecord(msg, peerId);
+            if (rec && !this.records.has(rec.id)) {
+              this.records.set(rec.id, rec);
+              if (++n % 5000 === 0) console.log(`indexing ${peerId}: ${this.records.size} songs so far...`);
+            }
+          }
+        }
+        this.maxId.set(peerId, newest);
+        console.log(`indexed ${peerId}: +${n} (total ${this.records.size})`);
+      }
+      this.indexedOnce = true;
+      this.saveCache();
+    } finally {
+      this.indexing = false;
+    }
   }
 
   searchLocal(q) {

@@ -141,8 +141,10 @@ export class TelegramSource {
 
   listChannels() {
     return this.cfg.channels.map(ref => {
-      const username = String(ref).replace(/^@/, "").replace(/^https?:\\/\\/(?:www\\.)?t\\.me\\//, "").replace(/\\/$/, "");
-      const peer = [...this.peers.values()].find(p => String(p.id) === String(ref) || p.username === username);
+      const value = String(ref);
+      const username = value.replace(/^@/, "").split("/").filter(Boolean).at(-1);
+      const peer = [...this.peers.values()].find(p =>
+        String(p.id) === value || (p.username && p.username.toLowerCase() === username.toLowerCase()));
       return { ref, peerId: peer ? String(peer.id) : null, title: peer?.title || peer?.username || null };
     });
   }

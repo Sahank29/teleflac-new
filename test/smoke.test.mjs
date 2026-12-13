@@ -122,3 +122,13 @@ test("private channel manager lists and adds a channel", async () => {
   assert.equal(added.status, 201);
   assert.equal((await added.json()).added, true);
 });
+
+
+test("health endpoint reports ready state", async () => {
+  const r = await fetch(`${base}/health`);
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.ready, true);
+  assert.equal(j.indexed, 1);
+});

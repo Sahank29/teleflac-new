@@ -124,6 +124,15 @@ test("private channel manager lists and adds a channel", async () => {
 });
 
 
+test("homepage provides service status and protected manager entry", async () => {
+  const r = await fetch(base + "/");
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /TeleFLAC/);
+  assert.match(html, /Open channel manager/);
+  assert.match(html, /fetch\("\/health"/);
+});
+
 test("health endpoint reports ready state", async () => {
   const r = await fetch(`${base}/health`);
   assert.equal(r.status, 200);

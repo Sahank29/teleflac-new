@@ -16,6 +16,8 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const app = express();
   app.set("trust proxy", true);
   app.disable("x-powered-by");
+  app.use(express.json({ limit: "2kb" }));
+  const log = (event, details = {}) => console.log(JSON.stringify({ event, at: new Date().toISOString(), ...details }));
 
   const base = (req) =>
     (publicUrl || `${req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
@@ -28,15 +30,16 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     return false;
   };
 
-  app.get("/health", (_req, res) => res.json({ ok: true, ready: source.ready, indexed: source.size }));
+  app.get("/health", (_req, res) => res.json({ ok: true, ready: source.ready, indexed: source.size, channels: source.listChannels?.().length ?? undefined }));
 
   // ---- audio bytes (signed, short-lived; the player sends no BitChord headers) ----
   const media = async (req, res) => {
     const id = req.params.id;
     if (!(await waitReady(res))) return;
-    if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) return notFound(res);
+    if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) { log("playback_rejected", { trackId: id, reason: "invalid_or_expired_signature" }); return notFound(res); }
     const rec = await source.get(id).catch(() => null);
-    if (!rec) return notFound(res);
+    if (!rec) { log("playback_not_found", { trackId: id }); return notFound(res); }
+    log("playback_started", { trackId: id, title: rec.title, artist: rec.artist, range: req.headers.range || "full", method: req.method });
 
     const range = parseRange(req.headers.range, rec.size);
     if (range === "invalid") {
@@ -53,19 +56,22 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       "Cache-Control": "private, no-store",
     });
     if (range) res.set("Content-Range", `bytes ${start}-${end}/${rec.size}`);
-    if (req.method === "HEAD") return res.end();
+    if (req.method === "HEAD") { log("playback_head_checked", { trackId: id, title: rec.title, bytes: end - start + 1 }); return res.end(); }
 
     let closed = false;
+    let bytesSent = 0;
     res.on("close", () => (closed = true));
     try {
       for await (const chunk of source.stream(id, start, end)) {
         if (closed) break;
+        bytesSent += chunk.length;
         if (!res.write(chunk)) await new Promise((r) => res.once("drain", r).once("close", r));
       }
     } catch (e) {
-      console.error("stream error", id, e.message);
+      log("playback_error", { trackId: id, title: rec.title, bytesSent, error: e.message });
       if (!res.headersSent) return res.status(502).end();
     }
+    log(closed ? "playback_interrupted" : "playback_completed", { trackId: id, title: rec.title, artist: rec.artist, bytesSent, expectedBytes: end - start + 1 });
     res.end();
   };
   app.get("/media/:id", media);
@@ -92,8 +98,10 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     const q = String(req.query.q || "").slice(0, 200).trim();
     if (!q) return res.json({ tracks: [] });
     if (!(await waitReady(res))) return;
+    log("search_started", { query: q });
     try {
       const rows = await source.search(q);
+      log(rows.length ? "search_found" : "search_not_found", { query: q, count: rows.length, tracks: rows.slice(0, 10).map(r => ({ id: r.id, title: r.title, artist: r.artist })) });
       res.set("Cache-Control", "no-store").json({
         tracks: rows.map((r) => {
           const f = formatInfo(r.fileName, r.mime);
@@ -108,7 +116,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
         }),
       });
     } catch (e) {
-      console.error("search error", e.message);
+      log("search_error", { query: q, error: e.message });
       res.status(502).json({ tracks: [], error: "telegram unavailable" });
     }
   };
@@ -116,7 +124,8 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const streamInfo = async (req, res) => {
     if (!(await waitReady(res))) return;
     const rec = await source.get(req.params.id).catch(() => null);
-    if (!rec) return notFound(res);
+    if (!rec) { log("stream_info_not_found", { trackId: req.params.id }); return notFound(res); }
+    log("stream_info_requested", { trackId: rec.id, title: rec.title, artist: rec.artist, size: rec.size });
     const f = formatInfo(rec.fileName, rec.mime);
     const bitrate = rec.duration ? Math.round((rec.size * 8) / rec.duration) : undefined;
     const url = `${base(req)}/media/${encodeURIComponent(rec.id)}?${signedQuery(mediaSecret, rec.id)}`;
@@ -133,8 +142,16 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   };
 
   if (secret) {
-    // Private mode: everything under the secret path segment.
     const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
+    app.get("/:secret/manage", guard, (_req, res) => res.set("Cache-Control", "no-store").type("html").send(MANAGE_HTML));
+    app.get("/:secret/admin/channels", guard, (_req, res) => res.set("Cache-Control", "no-store").json({ channels: source.listChannels(), indexed: source.size }));
+    app.post("/:secret/admin/channels", guard, async (req, res) => {
+      const channel = String(req.body?.channel || "").trim();
+      if (!channel || channel.length > 200) return res.status(400).json({ error: "Enter a channel ID, @username, or t.me link (max 200 characters)." });
+      try { const result = await source.addChannel(channel); log("channel_management_result", result); res.status(result.added ? 201 : 200).json(result); }
+      catch (e) { log("channel_add_failed", { channel, error: e.message }); res.status(400).json({ error: e.message }); }
+    });
+    // Private mode: everything under the secret path segment.
     app.get("/:secret/manifest.json", guard, manifest);
     app.get("/:secret/search", guard, search);
     app.get("/:secret/stream/:id", guard, streamInfo);
@@ -148,3 +165,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.use((_req, res) => notFound(res));
   return app;
 }
+
+const MANAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Music · Channels</title><style>
+:root{color-scheme:dark;font:15px system-ui;background:#0b0d12;color:#edf0f7}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}.panel{width:min(620px,100%);background:#141923;border:1px solid #293244;border-radius:18px;padding:24px;box-shadow:0 18px 60px #0007}h1{font-size:22px;margin:0 0 6px}.sub{color:#9ba8bb;margin:0 0 24px}.field{display:flex;gap:10px;flex-wrap:wrap}input{flex:1;min-width:220px;background:#0d121b;border:1px solid #354158;border-radius:10px;color:#fff;padding:13px}button{border:0;border-radius:10px;background:#dce7ff;color:#111827;font-weight:700;padding:0 18px;min-height:44px;cursor:pointer}button:disabled{opacity:.5}.status{min-height:24px;color:#a8c7ff;margin:12px 0}ul{list-style:none;padding:0;margin:18px 0 0}li{padding:12px 0;border-top:1px solid #293244;overflow-wrap:anywhere}.meta{color:#8f9bb0;font-size:13px;margin-top:3px}.count{color:#b8c5d9;font-size:13px;margin-top:18px}</style></head><body><main class="panel"><h1>Telegram Music · Channel manager</h1><p class="sub">Add a Telegram channel or group to your indexed music library.</p><form id="add" class="field"><input id="channel" name="channel" placeholder="-1001234567890, @username, or t.me link" required maxlength="200"><button id="submit">Add channel</button></form><div id="status" class="status" role="status"></div><h2>Configured channels</h2><ul id="channels"><li>Loading…</li></ul><div id="count" class="count"></div></main><script>
+const list=document.querySelector("#channels"),status=document.querySelector("#status"),count=document.querySelector("#count"),button=document.querySelector("#submit");async function refresh(){const r=await fetch("./admin/channels");if(!r.ok)throw new Error("Could not load channel list ("+r.status+")");const j=await r.json();list.replaceChildren();for(const c of j.channels){const li=document.createElement("li"),name=document.createElement("div"),meta=document.createElement("div");name.textContent=c.title||c.ref;meta.className="meta";meta.textContent=c.ref+(c.peerId?" · "+c.peerId:"");li.append(name,meta);list.append(li)}if(!j.channels.length){const li=document.createElement("li");li.textContent="No channels configured";list.append(li)}count.textContent=j.channels.length+" channel(s) · "+Number(j.indexed||0).toLocaleString()+" indexed songs"}document.querySelector("#add").addEventListener("submit",async e=>{e.preventDefault();button.disabled=true;status.textContent="Resolving channel and saving configuration…";try{const r=await fetch("./admin/channels",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({channel:document.querySelector("#channel").value.trim()})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not add channel");status.textContent=j.added?"Added. Indexing has started.":"Already configured.";document.querySelector("#channel").value="";await refresh()}catch(err){status.textContent=err.message}finally{button.disabled=false}});refresh().catch(e=>{list.textContent=e.message});</script></body></html>`;

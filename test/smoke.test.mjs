@@ -13,6 +13,8 @@ const source = {
   ready: true, size: 1,
   search: async (q) => (tokens(q).every((t) => "midnight signal example artist".includes(t)) ? [rec] : []),
   get: async (id) => (id === rec.id ? rec : null),
+  listChannels: () => [{ ref: "@demo", peerId: "123", title: "Demo" }],
+  addChannel: async channel => ({ added: true, ref: channel, peerId: "456", title: "New channel" }),
   async *stream(_id, s, e) { yield DATA.subarray(s, Math.min(s + 400, e + 1)); if (s + 400 <= e) yield DATA.subarray(s + 400, e + 1); },
 };
 const secret = "s3cr3t-s3cr3t-s3cr3t";
@@ -107,4 +109,16 @@ test("manifest name includes song count and total library size", async () => {
   } finally {
     await new Promise(resolve => srv.close(resolve));
   }
+});
+
+
+test("private channel manager lists and adds a channel", async () => {
+  const page = await fetch(`${base}/${secret}/manage`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /Channel manager/);
+  const list = await fetch(`${base}/${secret}/admin/channels`).then(r => r.json());
+  assert.equal(list.channels[0].ref, "@demo");
+  const added = await fetch(`${base}/${secret}/admin/channels`, { method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({channel:"@newchannel"}) });
+  assert.equal(added.status, 201);
+  assert.equal((await added.json()).added, true);
 });

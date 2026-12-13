@@ -13,7 +13,7 @@ const ALIASES = {
 };
 const need = (k) => {
   const v = [k, ...(ALIASES[k] || [])].map((n) => process.env[n]).find(Boolean);
-  if (!v) { console.error(`Missing env var ${k}${ALIASES[k] ? ` (or ${ALIASES[k].join(" / ")})` : ""}`); process.exit(1); }
+  if (!v) { console.error(`[CONFIG ERROR] Missing setting: ${k}${ALIASES[k] ? ` (or ${ALIASES[k].join(" / ")})` : ""}`); process.exit(1); }
   return v;
 };
 
@@ -21,7 +21,7 @@ const need = (k) => {
 // Anyone who has the link can then search and stream the channel through your Telegram account.
 const openAccess = /^(1|true|yes)$/i.test(process.env.OPEN_ACCESS || "");
 const secret = openAccess ? "" : need("ADDON_SECRET");
-if (!openAccess && secret.length < 16) { console.error("ADDON_SECRET must be at least 16 characters"); process.exit(1); }
+if (!openAccess && secret.length < 16) { console.error("[CONFIG ERROR] ADDON_SECRET must be at least 16 characters"); process.exit(1); }
 // Signs the /media links. Stable across restarts: derived from the addon secret, or from the session
 // string in open mode (so stream links from before a sleep still play).
 const mediaSecret = process.env.MEDIA_SECRET ||
@@ -42,9 +42,9 @@ const app = createApp(source, { secret, mediaSecret, publicUrl });
 const port = Number(process.env.PORT || 8787);
 
 // Listen first so Render's health check passes while Telegram connects.
-app.listen(port, () => console.log(`listening on :${port}${openAccess ? " (open access, no secret in URL)" : ""}`));
+app.listen(port, () => console.log(`[HTTP READY] Listening on port ${port}${openAccess ? " · open access" : ""}`));
 source.start().then(() => {
-  console.log("telegram ready");
+  console.log("[READY] Telegram music source initialized");
   const host = publicUrl || "https://<your-service>.onrender.com";
-  console.log(`BitChord addon URL: ${host}${openAccess ? "" : "/<ADDON_SECRET>"}/manifest.json`);
-}).catch((e) => { console.error("startup failed:", e.message); process.exit(1); });
+  console.log(`[ADDON] BitChord manifest: ${host}${openAccess ? "" : "/<ADDON_SECRET>"}/manifest.json`);
+}).catch((e) => { console.error("[STARTUP ERROR]", e.message); process.exit(1); });

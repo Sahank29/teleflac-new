@@ -24,6 +24,7 @@ const EVENT_LABELS = {
   channel_config_save_started: "Channel Config Save",
   channel_config_exported: "Channel Config Saved",
   channel_config_save_failed: "Channel Config Save Failed",
+  snapshot_lookup_failed: "Snapshot Lookup Failed",
   channel_config_restore_started: "Channel Config Restore",
   channel_added: "Channel Added",
   channel_resolve_started: "Channel Resolve",
@@ -324,7 +325,12 @@ export class TelegramSource {
     this.cfg.channels.push(channel);
     this.peers.set(peerId, entity);
     try { await this.saveChannels(); }
-    catch (e) { this.cfg.channels = oldRefs; this.peers.delete(peerId); throw new Error(`Channel resolved but its configuration could not be saved: ${e.message}`); }
+    catch (e) {
+      this.cfg.channels = oldRefs;
+      this.peers.delete(peerId);
+      logEvent("channel_config_save_failed", { channel, error: e.message }, true);
+      throw new Error(`Channel resolved but its configuration could not be saved: ${e.message}`);
+    }
     logEvent("channel_added", { ref: channel, peerId, title: entity.title || entity.username || peerId });
     this.indexAgain = true;
     this.indexAll().catch(() => {});
@@ -415,8 +421,17 @@ export class TelegramSource {
     let hits = [];
     try {
       hits = (await this.client.getMessages("me", { search: SNAP_TAG, limit: 20 })).filter(isSnap);
-    } catch {}
-    if (!hits.length) hits = (await this.client.getMessages("me", { limit: 100 })).filter(isSnap);
+    } catch (e) {
+      logEvent("snapshot_lookup_failed", { stage: "tag search", error: e.message }, true);
+    }
+    if (!hits.length) {
+      try {
+        hits = (await this.client.getMessages("me", { limit: 100 })).filter(isSnap);
+      } catch (e) {
+        logEvent("snapshot_lookup_failed", { stage: "recent messages fallback", error: e.message }, true);
+        throw e;
+      }
+    }
     return hits.sort((a, b) => b.id - a.id);
   }
 

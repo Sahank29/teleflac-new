@@ -1,5 +1,5 @@
 import express from "express";
-import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo } from "./util.js";
+import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo, formatBytes } from "./util.js";
 
 /**
  * source must implement:
@@ -75,8 +75,9 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const manifest = (_req, res) => {
     // BitChord has no library screen for addons, so the song count goes in the name.
     // Shown only once the first full index pass is done (a partial count would mislead).
-    const count = source.indexedOnce && source.size > 0
-      ? ` (${source.size.toLocaleString("en-US")} songs)` : "";
+    const ready = source.indexedOnce && source.size > 0;
+    const total = ready && source.totalBytes > 0 ? ` · ${formatBytes(source.totalBytes)}` : "";
+    const count = ready ? ` (${source.size.toLocaleString("en-US")} songs${total})` : "";
     res.set("Cache-Control", "no-store").json({
       id: "app.bitchord-telegram-addon",
       name: `Telegram Music${count}`,

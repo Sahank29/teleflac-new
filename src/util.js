@@ -88,3 +88,12 @@ export function parseFileName(fileName) {
   if (idx > 0) return { artist: noNum.slice(0, idx).trim(), title: noNum.slice(idx + 3).trim() };
   return { artist: "", title: noNum || base };
 }
+
+
+/** Format a byte count using binary units. */
+export function formatBytes(n) {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i >= 3 ? 1 : 0)} ${units[i]}`;
+}

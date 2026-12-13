@@ -27,6 +27,8 @@ export class TelegramSource {
     this.indexing = false;
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
+    this._bytes = 0; // combined size of all indexed songs
+    this.indexDirty = false; // true when search/get adds a record not yet saved to the snapshot
     this.peers = new Map(); // peerId -> input entity
     this.msgCache = new Map(); // id -> {msg, at}
     this.liveCache = new Map(); // normalized query -> {ids, at}
@@ -46,6 +48,21 @@ export class TelegramSource {
 
   get size() {
     return this.records.size;
+  }
+
+  /** Combined file size of every indexed song, in bytes. */
+  get totalBytes() {
+    return this._bytes;
+  }
+
+  /** Add or replace a record and keep the running total correct. */
+  addRecord(rec, replace = true) {
+    const old = this.records.get(rec.id);
+    if (old && !replace) return false;
+    this.records.set(rec.id, rec);
+    this._bytes += (rec.size || 0) - (old?.size || 0);
+    this.indexDirty = true;
+    return true;
   }
 
   async start() {
@@ -166,7 +183,16 @@ export class TelegramSource {
     if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
     try {
       const j = JSON.parse(fs.readFileSync(this.cacheFile, "utf8"));
-      for (const r of j.records) if (this.peers.has(r.peerId)) this.records.set(r.id, r);
+      let skipped = 0;
+      for (const r of j.records) {
+        if (this.peers.has(r.peerId)) this.records.set(r.id, r);
+        else skipped++;
+      }
+      // Older snapshots lack totalBytes; also recount if configured channels caused records to be skipped.
+      this._bytes = !skipped && Number.isFinite(j.totalBytes)
+        ? j.totalBytes
+        : [...this.records.values()].reduce((n, r) => n + (r.size || 0), 0);
+      this.indexDirty = false;
       for (const [k, v] of Object.entries(j.maxId || {})) if (this.peers.has(k)) this.maxId.set(k, v);
       this.indexedOnce = this.records.size > 0;
       console.log(`loaded index cache: ${this.records.size} songs`);
@@ -180,7 +206,7 @@ export class TelegramSource {
     try {
       fs.mkdirSync(this.cfg.dataDir, { recursive: true });
       const tmp = this.cacheFile + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify({ records: [...this.records.values()], maxId: Object.fromEntries(this.maxId) }));
+      fs.writeFileSync(tmp, JSON.stringify({ records: [...this.records.values()], maxId: Object.fromEntries(this.maxId), totalBytes: this._bytes }));
       fs.renameSync(tmp, this.cacheFile);
     } catch (e) {
       console.error("could not save index cache:", e.message);
@@ -261,7 +287,7 @@ export class TelegramSource {
             if (msg.id > newest) newest = msg.id;
             const rec = this.toRecord(msg, peerId);
             if (rec && !this.records.has(rec.id)) {
-              this.records.set(rec.id, rec);
+              this.addRecord(rec);
               if (++n % 5000 === 0) console.log(`indexing ${peerId}: ${this.records.size} songs so far...`);
             }
           }
@@ -272,9 +298,14 @@ export class TelegramSource {
       }
       this.indexedOnce = true;
       this.saveCache();
-      // Upload only when something changed (or no snapshot exists yet), not on every 30-minute refresh.
-      if (added > 0 || !this.snapshotSaved) {
-        try { await this.uploadSnapshot(); } catch (e) { console.error("snapshot upload failed:", e.message); }
+      // Persist new records found by indexing, search, or get. Avoid uploading on unchanged refreshes.
+      if (this.indexDirty || added > 0 || !this.snapshotSaved) {
+        try {
+          await this.uploadSnapshot();
+          this.indexDirty = false;
+        } catch (e) {
+          console.error("snapshot upload failed:", e.message);
+        }
       }
     } finally {
       this.indexing = false;
@@ -307,7 +338,7 @@ export class TelegramSource {
     for (const [peerId, entity] of this.peers) {
       for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
         const rec = this.toRecord(msg, peerId);
-        if (rec) { this.records.set(rec.id, this.records.get(rec.id) || rec); found.push(rec.id); }
+        if (rec) { this.addRecord(rec, false); found.push(rec.id); }
       }
     }
     this.liveCache.set(key, { ids: found, at: Date.now() });
@@ -323,7 +354,7 @@ export class TelegramSource {
     if (!entity) return null;
     const [msg] = await this.client.getMessages(entity, { ids: [Number(m[2])] });
     const rec = this.toRecord(msg, m[1]);
-    if (rec) this.records.set(rec.id, rec);
+    if (rec) this.addRecord(rec);
     return rec;
   }
 

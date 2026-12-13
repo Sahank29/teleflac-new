@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
-import { parseRange, parseFileName, tokens } from "../src/util.js";
+import { parseRange, parseFileName, tokens, formatBytes } from "../src/util.js";
+import { TelegramSource } from "../src/telegram.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const DATA = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
 const rec = { id: "123_7", title: "Midnight Signal", artist: "Example Artist", duration: 10, fileName: "01 - Example Artist - Midnight Signal.flac", mime: "audio/flac", size: DATA.length };
@@ -58,4 +62,49 @@ test("answers 503 + Retry-After instead of an empty result while Telegram is sti
     const r = await fetch(`http://127.0.0.1:${srv.address().port}/${secret}/search?q=midnight`);
     assert.equal(r.status, 503); assert.equal(r.headers.get("retry-after"), "10");
   } finally { srv.close(); }
+});
+
+
+test("total size is persisted, restored, and handles replaced records", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "teleflac-test-"));
+  const make = () => {
+    const s = new TelegramSource({ channels: [], dataDir });
+    s.peers.set("1", {});
+    return s;
+  };
+  const a = make();
+  a.addRecord({ id: "1_1", peerId: "1", size: 100 });
+  a.addRecord({ id: "1_2", peerId: "1", size: 50 });
+  a.addRecord({ id: "1_2", peerId: "1", size: 70 });
+  a.addRecord({ id: "1_1", peerId: "1", size: 999 }, false);
+  assert.equal(a.totalBytes, 170);
+  a.saveCache();
+  assert.equal(JSON.parse(fs.readFileSync(a.cacheFile, "utf8")).totalBytes, 170);
+  const b = make();
+  b.loadCache();
+  assert.equal(b.size, 2);
+  assert.equal(b.totalBytes, 170);
+  const old = JSON.parse(fs.readFileSync(a.cacheFile, "utf8"));
+  delete old.totalBytes;
+  fs.writeFileSync(a.cacheFile, JSON.stringify(old));
+  const c = make();
+  c.loadCache();
+  assert.equal(c.totalBytes, 170);
+  const skipped = new TelegramSource({ channels: [], dataDir });
+  skipped.loadCache();
+  assert.equal(skipped.totalBytes, 0);
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("manifest name includes song count and total library size", async () => {
+  const src = { ready: true, indexedOnce: true, size: 2, totalBytes: 3 * 1024 ** 3 };
+  const a = createApp(src, { secret: "s", mediaSecret: "m" });
+  const srv = a.listen(0);
+  try {
+    const m = await fetch(`http://127.0.0.1:${srv.address().port}/s/manifest.json`).then(r => r.json());
+    assert.equal(m.name, "Telegram Music (2 songs · 3.0 GB)");
+    assert.equal(formatBytes(512), "512 B");
+  } finally {
+    await new Promise(resolve => srv.close(resolve));
+  }
 });

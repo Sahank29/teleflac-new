@@ -27,7 +27,8 @@ const source = new TelegramSource({
   apiHash: need("TG_API_HASH"),
   session: need("TG_SESSION"),
   channels: need("TG_CHANNELS").split(",").map((s) => s.trim()).filter(Boolean),
-  indexLimit: Number(process.env.TG_INDEX_LIMIT || 5000),
+    indexLimit: Number(process.env.TG_INDEX_LIMIT || 0), // 0 = whole channel
+  dataDir: process.env.DATA_DIR || "", // optional persistent disk path, e.g. /data
   refreshMinutes: Number(process.env.TG_REFRESH_MINUTES || 30),
 });
 

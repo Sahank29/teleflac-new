@@ -455,12 +455,12 @@ export class TelegramSource {
       logEvent("snapshot_extract_started", { bytes: compressedSize });
       const compressedSize = fs.statSync(gz).size;
       let extractedInput = 0;
-      let lastExtractPercent = -1;
+      let lastExtractPercent = 0;
       const extractMeter = new Transform({
         transform(chunk, encoding, callback) {
           extractedInput += chunk.length;
           const percent = compressedSize ? Math.floor((extractedInput / compressedSize) * 100) : 100;
-          if (percent !== lastExtractPercent && (percent === 100 || percent % 5 === 0)) {
+          if ((percent >= lastExtractPercent + 5 || percent === 100)) {
             lastExtractPercent = percent;
             logProgress("Extract", extractedInput, compressedSize, "compressed data read");
           }
@@ -491,7 +491,7 @@ export class TelegramSource {
         transform(chunk, encoding, callback) {
           compressedInput += chunk.length;
           const percent = Math.min(100, Math.floor((compressedInput / rawBytes) * 100));
-          if (percent !== lastCompressPercent && (percent === 100 || percent % 5 === 0)) {
+          if ((percent >= lastCompressPercent + 5 || percent === 100)) {
             lastCompressPercent = percent;
             logProgress("EXPORT", compressedInput, rawBytes, "compressing");
           }
@@ -510,7 +510,7 @@ export class TelegramSource {
         progressCallback: (current, total = compressedBytes) => {
           if (!total) return;
           const percent = Math.min(100, Math.floor((current / total) * 100));
-          if (percent !== lastUploadPercent && (percent === 100 || percent % 5 === 0)) {
+          if ((percent >= lastUploadPercent + 5 || percent === 100)) {
             lastUploadPercent = percent;
             logProgress("UPLOAD", current, total);
           }
@@ -553,13 +553,13 @@ export class TelegramSource {
           console.log(`[Scan Phase] ${entity.title || entity.username || String(peerId)} · ${filterName}`);
           const iterator = this.client.iterMessages(entity, { filter, limit, minId, waitTime: 0.4 });
           let checkedMessages = 0;
-          let lastPercent = -1;
+          let lastPercent = 0;
           for await (const msg of iterator) {
             checkedMessages++;
             const totalMessages = Number(iterator.total || 0);
             if (totalMessages > 0) {
               const percent = Math.min(100, Math.floor((checkedMessages / totalMessages) * 100));
-              if (percent !== lastPercent && (percent === 100 || percent % 5 === 0)) {
+              if ((percent >= lastPercent + 5 || percent === 100)) {
                 lastPercent = percent;
                 console.log(`[Scan Progress] ${String(percent).padStart(3, " ")}% · ${checkedMessages.toLocaleString()} / ${totalMessages.toLocaleString()} messages · ${this.records.size.toLocaleString()} songs indexed · ${filterName}`);
               }

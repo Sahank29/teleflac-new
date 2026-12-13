@@ -22,6 +22,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     search_found: "Search Found",
     search_not_found: "Search Not Found",
     search_error: "Search Failed",
+    service_not_ready: "Service Not Ready",
     playback_started: "Streaming",
     playback_completed: "Stream Completed",
     playback_interrupted: "Stream Interrupted",
@@ -49,9 +50,19 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     if (details.reason) parts.push(String(details.reason));
     if (details.added !== undefined) parts.push(details.added ? "added" : "already configured");
     if (details.ref) parts.push(String(details.ref));
+    if (details.format) parts.push(String(details.format).toUpperCase());
+    if (details.quality) parts.push(String(details.quality));
     if (details.error) parts.push(String(details.error));
     const line = `[${label}]${parts.length ? " · " + parts.join(" · ") : ""}`;
     (error ? console.error : console.log)(line);
+    if (event === "search_found") {
+      for (const [i, item] of (details.tracks || []).entries()) {
+        console.log(`  ${String(i + 1).padStart(2, " ")}. ${item.title || "Unknown title"} — ${item.artist || "Unknown artist"} · ${formatBytes(item.size || 0)}`);
+      }
+      if ((details.count || 0) > (details.tracks || []).length) {
+        console.log(`  …and ${(details.count - details.tracks.length).toLocaleString()} more result(s)`);
+      }
+    }
   };
 
   const base = (req) =>
@@ -194,6 +205,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     app.post("/:secret/admin/channels", guard, async (req, res) => {
       const channel = String(req.body?.channel || "").trim();
       if (!channel || channel.length > 200) return res.status(400).json({ error: "Enter a channel ID, @username, or t.me link (max 200 characters)." });
+      log("channel_management_started", { ref: channel });
       try { const result = await source.addChannel(channel); log("channel_management_result", result); res.status(result.added ? 201 : 200).json(result); }
       catch (e) { log("channel_add_failed", { ref: channel, error: e.message }, true); res.status(400).json({ error: e.message }); }
     });

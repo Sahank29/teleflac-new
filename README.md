@@ -46,7 +46,7 @@ A `Dockerfile` is included. The server also reads `URL_SECRET`, `TELEGRAM_API_ID
 Render wakes a sleeping service on the first request, but a cold start takes 30–60 s and BitChord waits only ~10 s per source, so the first search after a sleep can be skipped. Two things cover this:
 
 - The server answers `503` with `Retry-After` while Telegram is still connecting (and waits up to 8 s for it), and rebuilds a track from its id after a restart, so a stream link from before the sleep still plays.
-- `.github/workflows/keepalive.yml` pings `/health` every 10 minutes. Add a repo secret `ADDON_URL` containing either the service base URL or the full BitChord addon manifest URL; the workflow extracts the host and pings the public `/health` endpoint. An external pinger such as UptimeRobot should also target `https://<your-service>.onrender.com/health`, not the secret manifest URL. One always-awake free service uses about 744 of Render's 750 free hours a month. GitHub pauses scheduled workflows after 60 days without repo activity, so push any commit to restart them.
+- `.github/workflows/keepalive.yml` pings `/health` every 10 minutes. The workflow defaults to this service URL, so no GitHub secret is required. Optionally, add a repo secret `ADDON_URL` containing either the service base URL or the full BitChord addon manifest URL; the workflow extracts the host and pings the public `/health` endpoint. An external pinger such as UptimeRobot should also target `https://<your-service>.onrender.com/health`, not the secret manifest URL. One always-awake free service uses about 744 of Render's 750 free hours a month. GitHub pauses scheduled workflows after 60 days without repo activity, so push any commit to restart them.
 
 ## Notes
 

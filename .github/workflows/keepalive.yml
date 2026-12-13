@@ -12,7 +12,7 @@ jobs:
           ADDON_URL: ${{ secrets.ADDON_URL }}
         shell: bash
         run: |
-          if [ -z "$ADDON_URL" ]; then echo "ADDON_URL secret not set, skipping"; exit 0; fi
+          if [ -z "$ADDON_URL" ]; then ADDON_URL="https://teleflac-new.onrender.com"; fi
           HEALTH_URL="$(node -e 'const u = new URL(process.env.ADDON_URL); process.stdout.write(u.origin + "/health")')"
           echo "Pinging Render health endpoint"
           curl -fsS --max-time 90 --retry 3 --retry-delay 15 "$HEALTH_URL" || echo "ping failed (service may be waking)"

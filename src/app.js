@@ -86,7 +86,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     if (!(await waitReady(res))) return;
     if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) { log("playback_rejected", { trackId: id, reason: "invalid_or_expired_signature" }); return notFound(res); }
     const rec = await source.get(id).catch(() => null);
-    if (!rec) { log("playback_not_found", { trackId: id }); return notFound(res); }
+    if (!rec) { log("playback_not_found", { reason: "track is not indexed" }); return notFound(res); }
     log("playback_started", { title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
 
     const range = parseRange(req.headers.range, rec.size);

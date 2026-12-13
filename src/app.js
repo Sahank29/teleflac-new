@@ -125,7 +125,21 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
           lastProgress = percent;
           console.log(`[Stream Progress] ${String(percent).padStart(3, " ")}% · ${formatBytes(Math.min(bytesSent, expectedBytes))} / ${formatBytes(expectedBytes)} · ${rec.title || "Unknown title"}${rec.artist ? " — " + rec.artist : ""}`);
         }
-        if (!res.write(chunk)) await new Promise((r) => res.once("drain", r).once("close", r));
+        if (!res.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const cleanup = () => {
+              res.off("drain", onDrain);
+              res.off("close", onClose);
+              res.off("error", onError);
+            };
+            const onDrain = () => { cleanup(); resolve(); };
+            const onClose = () => { closed = true; cleanup(); resolve(); };
+            const onError = (error) => { cleanup(); reject(error); };
+            res.once("drain", onDrain);
+            res.once("close", onClose);
+            res.once("error", onError);
+          });
+        }
       }
     } catch (e) {
       log("playback_error", { title: rec.title, artist: rec.artist, bytesSent, error: e.message }, true);

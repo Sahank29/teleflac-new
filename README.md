@@ -27,7 +27,13 @@ git push -u origin main
 
 Render dashboard → **New → Web Service** → pick this repo (it builds the `Dockerfile`). Add environment variables: `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`, `TG_CHANNELS` (comma separated: `@name`, `t.me/name`, numeric id, or exact chat title) and `ADDON_SECRET` (at least 16 random characters). Health check path: `/health`.
 
-## 4. Manage channels and inspect activity\n\nOpen `https://<your-service>.onrender.com/<ADDON_SECRET>/manage` in a browser. Enter a numeric channel ID, `@username`, or `t.me` link and select **Add channel**. The service resolves it, saves the channel list in Telegram Saved Messages, and starts indexing it. Added channels are restored after a Render restart. Keep the secret path private.\n\nRender app logs now emit structured events for searches (found/not found), stream requests and playback completion/interruption, channel additions and indexing, cache saves, and snapshot import/export/upload/cleanup. Search queries and matching track details are included so they can be inspected in Render Logs.\n\n## 5. Add to BitChord
+## 4. Manage channels and inspect activity
+
+Open `https://<your-service>.onrender.com/<ADDON_SECRET>/manage` in a browser. Enter a numeric channel ID, `@username`, or `t.me` link and select **Add channel**. The service resolves it, saves the channel list in Telegram Saved Messages, and starts indexing it. Added channels are restored after a Render restart. Keep the secret path private.
+
+Render app logs use readable bracketed events rather than raw JSON. They cover startup, Telegram connection and reconnects, channel configuration, cache loading/saving, snapshot restore/export/upload/cleanup, initial and incremental indexing, local and Telegram searches, stream setup, byte-range playback progress, completion, interruption, and errors. Long-running operations show percentages when a reliable total is available; otherwise they show processed counts instead of misleading percentages. Search results include track names, artists, and file sizes.
+
+## 5. Add to BitChord
 
 Settings → Sources → **Add an addon** → paste:
 

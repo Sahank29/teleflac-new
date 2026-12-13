@@ -77,6 +77,7 @@ const EVENT_LABELS = {
   stream_message_loaded: "Stream Message Loaded",
   stream_message_failed: "Stream Message Failed",
   telegram_file_dc_changed: "Telegram DC Changed",
+  telegram_file_chunk_retry: "Telegram File Chunk Retry",
   telegram_file_chunk_failed: "Telegram File Chunk Failed",
 };
 
@@ -689,18 +690,35 @@ export class TelegramSource {
     let off = start - (start % REQ);
     while (off <= end) {
       let res;
-      try {
-        res = await this.client.invokeWithSender(
-          new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
-      } catch (e) {
-        if (e.newDc) {
-          logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
-          sender = await this.client.getSender(e.newDc);
-          continue;
+      let lastError;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          res = await this.client.invokeWithSender(
+            new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
+          lastError = null;
+          break;
+        } catch (e) {
+          lastError = e;
+          if (e.newDc) {
+            logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
+            try { sender = await this.client.getSender(e.newDc); }
+            catch (senderError) { lastError = senderError; }
+          } else if (attempt < 3) {
+            logEvent("telegram_file_chunk_retry", { title: rec.title, offset: off, attempt, error: e.message });
+            await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+            try {
+              if (!this.client.connected) await this.client.connect();
+              sender = await this.client.getSender(info.dcId);
+            } catch (reconnectError) {
+              lastError = reconnectError;
+            }
+          }
         }
-        logEvent("telegram_file_chunk_failed", { title: rec.title, offset: off, error: e.message }, true);
+      }
+      if (lastError) {
+        logEvent("telegram_file_chunk_failed", { title: rec.title, offset: off, error: lastError.message }, true);
         this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
-        throw e;
+        throw lastError;
       }
       const buf = res.bytes;
       if (!buf?.length) return;

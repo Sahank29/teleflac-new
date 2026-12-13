@@ -72,9 +72,13 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
 
   app.get("/:secret/manifest.json", guard, (_req, res) => {
+    // BitChord has no library screen for addons, so the song count goes in the name.
+    // Shown only once the first full index pass is done (a partial count would mislead).
+    const count = source.indexedOnce && source.size > 0
+      ? ` (${source.size.toLocaleString("en-US")} songs)` : "";
     res.set("Cache-Control", "no-store").json({
       id: "app.bitchord-telegram-addon",
-      name: "Telegram Music",
+      name: `Telegram Music${count}`,
       version,
       resources: ["search", "stream"],
       allowDownloads: 1,

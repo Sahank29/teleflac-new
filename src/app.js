@@ -17,7 +17,36 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.set("trust proxy", true);
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2kb" }));
-  const log = (event, details = {}) => console.log(JSON.stringify({ event, at: new Date().toISOString(), ...details }));
+  const log = (event, details = {}) => {
+    const label = event.replace(/_/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase());
+    if (event === "search_started") {
+      console.log(`[Search Started] ${details.query}`);
+      return;
+    }
+    if (event === "search_found" || event === "search_not_found") {
+      console.log(event === "search_found"
+        ? `[Search Found] ${details.count} tracks for "${details.query}"`
+        : `[Search Not Found] "${details.query}"`);
+      for (const [i, track] of (details.tracks || []).entries()) {
+        console.log(`  ${i + 1}. ${track.title || "Unknown title"} — ${track.artist || "Unknown artist"} · ${formatBytes(track.size || 0)}`);
+      }
+      if ((details.count || 0) > (details.tracks || []).length) {
+        console.log(`  …and ${details.count - details.tracks.length} more`);
+      }
+      return;
+    }
+    if (event === "playback_started") {
+      console.log(`[Streaming] ${details.title || "Unknown title"} — ${details.artist || "Unknown artist"} · ${formatBytes(details.size || 0)}`);
+      return;
+    }
+    if (event === "playback_completed" || event === "playback_interrupted") {
+      console.log(`[${event === "playback_completed" ? "Stream Completed" : "Stream Interrupted"}] ${details.title || "Unknown title"} — ${details.artist || "Unknown artist"} · Sent ${formatBytes(details.bytesSent || 0)}`);
+      return;
+    }
+    const parts = Object.entries(details).filter(([, value]) => value !== undefined && value !== null)
+      .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : value}`);
+    console.log(`[${label}]${parts.length ? " " + parts.join(" · ") : ""}`);
+  };
 
   const base = (req) =>
     (publicUrl || `${req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
@@ -40,7 +69,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) { log("playback_rejected", { trackId: id, reason: "invalid_or_expired_signature" }); return notFound(res); }
     const rec = await source.get(id).catch(() => null);
     if (!rec) { log("playback_not_found", { trackId: id }); return notFound(res); }
-    log("playback_started", { trackId: id, title: rec.title, artist: rec.artist, range: req.headers.range || "full", method: req.method });
+    log("playback_started", { trackId: id, title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
 
     const range = parseRange(req.headers.range, rec.size);
     if (range === "invalid") {
@@ -102,7 +131,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     log("search_started", { query: q });
     try {
       const rows = await source.search(q);
-      log(rows.length ? "search_found" : "search_not_found", { query: q, count: rows.length, tracks: rows.slice(0, 10).map(r => ({ id: r.id, title: r.title, artist: r.artist })) });
+      log(rows.length ? "search_found" : "search_not_found", { query: q, count: rows.length, tracks: rows.map(r => ({ id: r.id, title: r.title, artist: r.artist, size: r.size })) });
       res.set("Cache-Control", "no-store").json({
         tracks: rows.map((r) => {
           const f = formatInfo(r.fileName, r.mime);

@@ -2,19 +2,26 @@ import { TelegramClient, Api, utils } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import bigInt from "big-integer";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+import { pipeline } from "node:stream/promises";
 import { tokens, normalize, parseFileName } from "./util.js";
 
 const REQ = 256 * 1024; // multiple of 4096 and a divisor of 1 MiB, as upload.getFile requires
 const MIMES = new Map(); // intern repeated mime strings: saves memory across 200k records
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
+const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 
 export class TelegramSource {
   constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
-    // indexLimit 0 = no cap. dataDir (optional, needs a persistent disk) caches the index across restarts.
+    // indexLimit 0 = no cap. dataDir caches the index on disk. With no persistent disk (Render free) it
+    // defaults to a temp folder, and the index is also saved to / restored from Telegram Saved Messages.
+    dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
     this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
     this.maxId = new Map(); // peerId -> newest message id already indexed (for incremental refresh)
     this.indexing = false;
+    this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
     this.peers = new Map(); // peerId -> input entity
     this.msgCache = new Map(); // id -> {msg, at}
@@ -55,6 +62,7 @@ export class TelegramSource {
       }
     }
     if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS (run `npm run channels`).");
+    await this.restoreSnapshot(); // pulls the saved index from Saved Messages if there is no local cache
     this.loadCache();
     this.ready = true;
     this._resolveReady();
@@ -128,6 +136,60 @@ export class TelegramSource {
     }
   }
 
+  /** Snapshot files in Saved Messages, newest first. */
+  async findSnapshots() {
+    const isSnap = (m) => m?.media && (m.message || "").startsWith(SNAP_TAG);
+    let hits = [];
+    try {
+      hits = (await this.client.getMessages("me", { search: SNAP_TAG, limit: 20 })).filter(isSnap);
+    } catch {}
+    if (!hits.length) hits = (await this.client.getMessages("me", { limit: 100 })).filter(isSnap);
+    return hits.sort((a, b) => b.id - a.id);
+  }
+
+  /** On startup with no local cache: download the newest snapshot so loadCache() can read it. */
+  async restoreSnapshot() {
+    if (!this.cacheFile || fs.existsSync(this.cacheFile)) return;
+    const gz = this.cacheFile + ".gz";
+    try {
+      const [latest] = await this.findSnapshots();
+      if (!latest) { console.log("no saved index snapshot found: full scan needed"); return; }
+      fs.mkdirSync(this.cfg.dataDir, { recursive: true });
+      await this.client.downloadMedia(latest, { outputFile: gz });
+      await pipeline(fs.createReadStream(gz), zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
+      this.snapshotSaved = true;
+      console.log("restored index snapshot from Saved Messages");
+    } catch (e) {
+      console.error("snapshot restore failed, will do a full scan:", e.message);
+      fs.rmSync(this.cacheFile, { force: true });
+    } finally {
+      fs.rmSync(gz, { force: true });
+    }
+  }
+
+  /** After the index is saved to disk: gzip it, send it to Saved Messages, then delete the older copies. */
+  async uploadSnapshot() {
+    if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
+    const gz = this.cacheFile + ".gz";
+    try {
+      await pipeline(fs.createReadStream(this.cacheFile), zlib.createGzip(), fs.createWriteStream(gz));
+      const old = await this.findSnapshots(); // looked up before sending, so the new copy is not in it
+      await this.client.sendFile("me", {
+        file: gz,
+        caption: `${SNAP_TAG} ${this.records.size} songs ${new Date().toISOString()}`,
+        forceDocument: true,
+      });
+      this.snapshotSaved = true;
+      console.log(`index snapshot saved to Saved Messages (${this.records.size} songs)`);
+      if (old.length) {
+        await this.client.deleteMessages("me", old.map((m) => m.id), { revoke: true })
+          .catch((e) => console.error("could not delete old snapshots:", e.message));
+      }
+    } finally {
+      fs.rmSync(gz, { force: true });
+    }
+  }
+
   /**
    * First pass reads the whole channel (newest first). Later passes only fetch messages newer than the
    * newest one already indexed (minId), so refreshing a 200,000-song channel stays cheap.
@@ -138,6 +200,7 @@ export class TelegramSource {
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
       const limit = this.cfg.indexLimit > 0 ? this.cfg.indexLimit : undefined;
+      let added = 0;
       for (const [peerId, entity] of this.peers) {
         const minId = this.maxId.get(peerId) || 0;
         let newest = minId;
@@ -153,10 +216,15 @@ export class TelegramSource {
           }
         }
         this.maxId.set(peerId, newest);
+        added += n;
         console.log(`indexed ${peerId}: +${n} (total ${this.records.size})`);
       }
       this.indexedOnce = true;
       this.saveCache();
+      // Upload only when something changed (or no snapshot exists yet), not on every 30-minute refresh.
+      if (added > 0 || !this.snapshotSaved) {
+        try { await this.uploadSnapshot(); } catch (e) { console.error("snapshot upload failed:", e.message); }
+      }
     } finally {
       this.indexing = false;
     }

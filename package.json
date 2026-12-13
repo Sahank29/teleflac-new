@@ -1,0 +1,20 @@
+{
+  "name": "bitchord-telegram-addon",
+  "version": "1.0.0",
+  "description": "BitChord HTTP addon that searches and streams audio from your own Telegram channels (server-side port of the on-device 'Unofficial Telegram music' Morphe patch).",
+  "type": "module",
+  "main": "src/index.js",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node scripts/login.mjs",
+    "channels": "node scripts/list-channels.mjs",
+    "test": "node --test test/smoke.test.mjs"
+  },
+  "dependencies": {
+    "big-integer": "^1.6.52",
+    "express": "^4.21.2",
+    "telegram": "^2.26.22"
+  }
+}

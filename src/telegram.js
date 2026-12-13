@@ -1,0 +1,190 @@
+import { TelegramClient, Api, utils } from "telegram";
+import { StringSession } from "telegram/sessions/index.js";
+import bigInt from "big-integer";
+import { tokens, normalize, parseFileName } from "./util.js";
+
+const REQ = 256 * 1024; // multiple of 4096 and a divisor of 1 MiB, as upload.getFile requires
+const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
+
+export class TelegramSource {
+  constructor({ apiId, apiHash, session, channels, indexLimit = 5000, refreshMinutes = 30 }) {
+    this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes };
+    this.records = new Map(); // id -> record
+    this.peers = new Map(); // peerId -> input entity
+    this.msgCache = new Map(); // id -> {msg, at}
+    this.liveCache = new Map(); // normalized query -> {ids, at}
+    this.ready = false;
+    this.readyPromise = new Promise((r) => (this._resolveReady = r));
+  }
+
+  /** Resolves true once Telegram is connected, false if it takes longer than ms. */
+  waitReady(ms) {
+    if (this.ready) return Promise.resolve(true);
+    return Promise.race([
+      this.readyPromise.then(() => true),
+      new Promise((r) => setTimeout(() => r(false), ms)),
+    ]);
+  }
+
+  get size() {
+    return this.records.size;
+  }
+
+  async start() {
+    const { apiId, apiHash, session } = this.cfg;
+    this.client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 });
+    await this.client.connect();
+    if (!(await this.client.checkAuthorization())) {
+      throw new Error("TG_SESSION is not logged in. Run `npm run login` again.");
+    }
+    try { await this.client.getDialogs({ limit: 300 }); } catch {} // warms the entity cache for numeric ids
+    for (const ref of this.cfg.channels) {
+      try {
+        const entity = await this.resolve(ref);
+        this.peers.set(String(entity.id), entity);
+        console.log(`channel ok: ${ref} -> ${entity.title || entity.username || entity.id}`);
+      } catch (e) {
+        console.error(`channel FAILED: ${ref}: ${e.message}`);
+      }
+    }
+    if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS (run `npm run channels`).");
+    this.ready = true;
+    this._resolveReady();
+    this.indexAll().catch((e) => console.error("index error", e.message));
+    setInterval(() => this.indexAll().catch((e) => console.error("index error", e.message)),
+      this.cfg.refreshMinutes * 60_000).unref();
+  }
+
+  async resolve(ref) {
+    const r = String(ref).trim();
+    if (/^-?\d+$/.test(r)) return this.client.getEntity(Number(r));
+    const m = /(?:t\.me\/|^@)([A-Za-z0-9_]+)/.exec(r);
+    if (m) return this.client.getEntity(m[1]);
+    const lower = r.toLowerCase();
+    const dialogs = await this.client.getDialogs({ limit: 300 });
+    const hit = dialogs.find((d) => (d.title || "").toLowerCase() === lower);
+    if (hit) return hit.entity;
+    return this.client.getEntity(r);
+  }
+
+  toRecord(msg, peerId) {
+    const doc = msg?.media?.document;
+    if (!doc || doc.className === "DocumentEmpty") return null;
+    const audio = doc.attributes?.find((a) => a instanceof Api.DocumentAttributeAudio);
+    const fileName = doc.attributes?.find((a) => a instanceof Api.DocumentAttributeFilename)?.fileName || "";
+    const mime = doc.mimeType || "";
+    if (audio?.voice) return null;
+    if (!audio && !/^audio\//.test(mime) && !AUDIO_EXT.test(fileName)) return null;
+    const parsed = parseFileName(fileName);
+    return {
+      id: `${peerId}_${msg.id}`,
+      peerId,
+      msgId: msg.id,
+      title: (audio?.title || parsed.title || fileName || "Untitled").trim(),
+      artist: (audio?.performer || parsed.artist || "").trim(),
+      duration: audio?.duration || 0,
+      fileName,
+      mime,
+      size: Number(doc.size),
+      hay: normalize(`${audio?.title || ""} ${audio?.performer || ""} ${fileName.replace(/\.[a-z0-9]+$/i, "")}`),
+    };
+  }
+
+  async indexAll() {
+    const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
+    for (const [peerId, entity] of this.peers) {
+      let n = 0;
+      for (const filter of filters) {
+        for await (const msg of this.client.iterMessages(entity, { filter, limit: this.cfg.indexLimit })) {
+          const rec = this.toRecord(msg, peerId);
+          if (rec && !this.records.has(rec.id)) { this.records.set(rec.id, rec); n++; }
+        }
+      }
+      console.log(`indexed ${peerId}: +${n} (total ${this.records.size})`);
+    }
+  }
+
+  searchLocal(q) {
+    const qt = tokens(q);
+    if (!qt.length) return [];
+    const scored = [];
+    for (const r of this.records.values()) {
+      const hit = qt.filter((t) => r.hay.includes(t)).length;
+      const strict = hit === qt.length;
+      if (!strict && hit < Math.ceil(qt.length * 0.6)) continue;
+      const titleN = normalize(r.title);
+      const score = (strict ? 100 : 0) + hit * 10 + (titleN === normalize(q) ? 50 : 0) + (qt.every((t) => titleN.includes(t)) ? 20 : 0);
+      scored.push([score, r]);
+    }
+    return scored.sort((a, b) => b[0] - a[0]).slice(0, 25).map((x) => x[1]);
+  }
+
+  async search(q) {
+    let rows = this.searchLocal(q);
+    if (rows.length) return rows;
+    // Index may be incomplete or stale: ask Telegram's own search, cached 5 min.
+    const key = normalize(q);
+    const cached = this.liveCache.get(key);
+    if (cached && Date.now() - cached.at < 300_000) return cached.ids.map((i) => this.records.get(i)).filter(Boolean);
+    const found = [];
+    for (const [peerId, entity] of this.peers) {
+      for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
+        const rec = this.toRecord(msg, peerId);
+        if (rec) { this.records.set(rec.id, this.records.get(rec.id) || rec); found.push(rec.id); }
+      }
+    }
+    this.liveCache.set(key, { ids: found, at: Date.now() });
+    return found.map((i) => this.records.get(i)).filter(Boolean);
+  }
+
+  /** Known record, or rebuilt from the id after a restart (ids are `<peerId>_<msgId>`). */
+  async get(id) {
+    const known = this.records.get(id);
+    if (known || !this.ready) return known || null;
+    const m = /^(-?\d+)_(\d+)$/.exec(id);
+    const entity = m && this.peers.get(m[1]);
+    if (!entity) return null;
+    const [msg] = await this.client.getMessages(entity, { ids: [Number(m[2])] });
+    const rec = this.toRecord(msg, m[1]);
+    if (rec) this.records.set(rec.id, rec);
+    return rec;
+  }
+
+  /** Fresh message each time: file references expire. Cached 10 min. */
+  async message(rec) {
+    const c = this.msgCache.get(rec.id);
+    if (c && Date.now() - c.at < 600_000) return c.msg;
+    const [msg] = await this.client.getMessages(this.peers.get(rec.peerId), { ids: [rec.msgId] });
+    if (!msg?.media) throw new Error("message gone");
+    this.msgCache.set(rec.id, { msg, at: Date.now() });
+    return msg;
+  }
+
+  /** Inclusive byte range [start, end] of the original file, no transcoding. */
+  async *stream(id, start, end) {
+    const rec = this.records.get(id);
+    if (!rec) return;
+    const msg = await this.message(rec);
+    const info = utils.getFileInfo(msg.media);
+    let sender = await this.client.getSender(info.dcId);
+    let off = start - (start % REQ);
+    while (off <= end) {
+      let res;
+      try {
+        res = await this.client.invokeWithSender(
+          new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
+      } catch (e) {
+        if (e.newDc) { sender = await this.client.getSender(e.newDc); continue; }
+        this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
+        throw e;
+      }
+      const buf = res.bytes;
+      if (!buf?.length) return;
+      const from = Math.max(start - off, 0);
+      const to = Math.min(end - off + 1, buf.length);
+      if (to > from) yield buf.subarray(from, to);
+      if (buf.length < REQ) return;
+      off += REQ;
+    }
+  }
+}

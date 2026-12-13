@@ -13,6 +13,10 @@ const MIMES = new Map(); // intern repeated mime strings: saves memory across 20
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 
+// The Telegram library can throw "Not connected" from its background loop while it reconnects.
+// Log it instead of letting it take the whole service down; the watchdog handles the reconnect.
+process.on("unhandledRejection", (e) => console.error("unhandled rejection:", e?.message || e));
+
 export class TelegramSource {
   constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
     // indexLimit 0 = no cap. dataDir caches the index on disk. With no persistent disk (Render free) it
@@ -46,7 +50,14 @@ export class TelegramSource {
 
   async start() {
     const { apiId, apiHash, session } = this.cfg;
-    this.client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 });
+    this.client = new TelegramClient(new StringSession(session), apiId, apiHash, {
+      connectionRetries: 10,
+      retryDelay: 2000,
+      autoReconnect: true,
+    });
+    // The library logs idle secondary connections closing ("Disconnecting...", "connection closed") as
+    // warnings. They are normal, so show errors only. Our own watchdog below reports real problems.
+    this.client.setLogLevel("error");
     await this.client.connect();
     if (!(await this.client.checkAuthorization())) {
       throw new Error("TG_SESSION is not logged in. Run `npm run login` again.");
@@ -69,6 +80,46 @@ export class TelegramSource {
     this.indexAll().catch((e) => console.error("index error", e.message));
     setInterval(() => this.indexAll().catch((e) => console.error("index error", e.message)),
       this.cfg.refreshMinutes * 60_000).unref();
+    this.startWatchdog();
+  }
+
+  /**
+   * Every minute: make sure the main Telegram connection is alive. If it is down (or a ping fails twice in
+   * a row), reconnect. Without this, a dropped connection stays down until the next 30-minute refresh.
+   */
+  startWatchdog() {
+    let fails = 0;
+    let busy = false;
+    setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        if (!this.client.connected) {
+          console.warn("telegram connection lost, reconnecting...");
+          await this.client.connect();
+          console.log("telegram reconnected");
+          fails = 0;
+        } else {
+          await this.client.invoke(new Api.Ping({ pingId: bigInt(Date.now()) }));
+          fails = 0;
+        }
+      } catch (e) {
+        fails++;
+        console.error(`telegram watchdog (${fails}): ${e.message}`);
+        if (fails >= 2) {
+          try {
+            await this.client.disconnect();
+            await this.client.connect();
+            console.log("telegram reconnected after failed pings");
+            fails = 0;
+          } catch (e2) {
+            console.error("telegram reconnect failed:", e2.message);
+          }
+        }
+      } finally {
+        busy = false;
+      }
+    }, 60_000).unref();
   }
 
   async resolve(ref) {

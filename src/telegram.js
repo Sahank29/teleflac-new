@@ -452,8 +452,8 @@ export class TelegramSource {
           }
         },
       });
-      logEvent("snapshot_extract_started", { bytes: compressedSize });
       const compressedSize = fs.statSync(gz).size;
+      logEvent("snapshot_extract_started", { bytes: compressedSize });
       let extractedInput = 0;
       let lastExtractPercent = 0;
       const extractMeter = new Transform({

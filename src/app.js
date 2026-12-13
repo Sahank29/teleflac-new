@@ -32,7 +32,10 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     playback_error: "Stream Failed",
     stream_info_requested: "Stream Ready",
     stream_info_not_found: "Stream Track Missing",
+    channel_management_started: "Channel Management Started",
     channel_management_result: "Channel Manager",
+    track_lookup_failed: "Track Lookup Failed",
+    request_failed: "Request Failed",
     channel_add_failed: "Channel Add Failed",
   };
   const log = (event, details = {}, error = false) => {
@@ -48,6 +51,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     if (details.range) parts.push(`range ${details.range}`);
     if (details.method && details.method !== "GET") parts.push(details.method);
     if (details.reason) parts.push(String(details.reason));
+    if (details.status !== undefined) parts.push(`HTTP ${details.status}`);
     if (details.added !== undefined) parts.push(details.added ? "added" : "already configured");
     if (details.ref) parts.push(String(details.ref));
     if (details.format) parts.push(String(details.format).toUpperCase());
@@ -85,7 +89,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     const id = req.params.id;
     if (!(await waitReady(res))) return;
     if (!mediaAllowed(mediaSecret, id, req.query.exp, req.query.sig)) { log("playback_rejected", { trackId: id, reason: "invalid_or_expired_signature" }); return notFound(res); }
-    const rec = await source.get(id).catch(() => null);
+    const rec = await source.get(id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
     if (!rec) { log("playback_not_found", { reason: "track is not indexed" }); return notFound(res); }
     log("playback_started", { title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
 
@@ -119,7 +123,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
         const percent = Math.min(100, Math.floor((bytesSent / expectedBytes) * 100));
         if (percent >= lastProgress + 10 || percent === 100) {
           lastProgress = percent;
-          console.log(`[Stream Progress] ${String(percent).padStart(3, " ")}% · ${formatBytes(Math.min(bytesSent, expectedBytes))} / ${formatBytes(expectedBytes)} · ${rec.title || "Unknown title"}`);
+          console.log(`[Stream Progress] ${String(percent).padStart(3, " ")}% · ${formatBytes(Math.min(bytesSent, expectedBytes))} / ${formatBytes(expectedBytes)} · ${rec.title || "Unknown title"}${rec.artist ? " — " + rec.artist : ""}`);
         }
         if (!res.write(chunk)) await new Promise((r) => res.once("drain", r).once("close", r));
       }
@@ -180,7 +184,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
 
   const streamInfo = async (req, res) => {
     if (!(await waitReady(res))) return;
-    const rec = await source.get(req.params.id).catch(() => null);
+    const rec = await source.get(req.params.id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
     if (!rec) { log("stream_info_not_found", { reason: "track is not in the index" }); return notFound(res); }
     log("stream_info_requested", { title: rec.title, artist: rec.artist, size: rec.size });
     const f = formatInfo(rec.fileName, rec.mime);
@@ -220,6 +224,11 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     app.get("/stream/:id", streamInfo);
   }
 
+  app.use((err, req, res, next) => {
+    log("request_failed", { method: req.method, status: err.status || 500, error: err.message }, true);
+    if (res.headersSent) return next(err);
+    res.status(err.status || 500).json({ error: err.status && err.status < 500 ? "invalid request" : "internal server error" });
+  });
   app.use((_req, res) => notFound(res));
   return app;
 }

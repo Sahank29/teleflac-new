@@ -437,11 +437,11 @@ export class TelegramSource {
         let n = 0;
         for (const filter of filters) {
           const iterator = this.client.iterMessages(entity, { filter, limit, minId, waitTime: 0.4 });
-          const totalMessages = Number(iterator.total || 0);
           let checkedMessages = 0;
           let lastPercent = -1;
           for await (const msg of iterator) {
             checkedMessages++;
+            const totalMessages = Number(iterator.total || 0);
             if (totalMessages > 0) {
               const percent = Math.min(100, Math.floor((checkedMessages / totalMessages) * 100));
               if (percent !== lastPercent && (percent === 100 || percent % 5 === 0)) {

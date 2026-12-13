@@ -15,59 +15,99 @@ const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 const CHANNELS_TAG = "teleflac-channels-v1"; // persistent channel configuration in Saved Messages
 
-const eventTitle = (event) => ({
-  channel_ready: "CHANNEL READY",
-  channel_resolve_failed: "CHANNEL ERROR",
-  channel_config_import_skipped: "CHANNEL CONFIG",
-  channel_config_imported: "CHANNEL CONFIG",
-  channel_config_import_failed: "CHANNEL CONFIG ERROR",
-  channel_config_exported: "CHANNEL CONFIG SAVED",
-  channel_added: "CHANNEL ADDED",
-  index_cache_loaded: "CACHE LOADED",
-  index_cache_load_failed: "CACHE ERROR",
-  index_cache_saved: "CACHE SAVED",
-  snapshot_import_started: "IMPORT",
-  snapshot_import_skipped: "IMPORT SKIPPED",
-  snapshot_imported: "IMPORT COMPLETE",
-  snapshot_import_failed: "IMPORT FAILED",
-  snapshot_export_started: "EXPORT",
-  snapshot_export_ready: "EXPORT READY",
-  snapshot_uploaded: "UPLOAD COMPLETE",
-  old_snapshots_deleted: "OLD SNAPSHOTS CLEANED",
-  old_snapshot_cleanup_failed: "CLEANUP ERROR",
-  channel_index_started: "SCAN",
-  channel_index_completed: "SCAN COMPLETE",
-  index_started: "INDEX",
-  index_completed: "INDEX COMPLETE",
-  index_failed: "INDEX FAILED",
-  queued_index_failed: "QUEUED INDEX FAILED",
-  channel_index_failed: "CHANNEL INDEX FAILED",
-  search_cache_hit: "SEARCH CACHE",
-  search_cache_miss: "SEARCH CACHE",
-  telegram_search_found: "TELEGRAM SEARCH",
-  telegram_search_not_found: "TELEGRAM SEARCH",
-  track_record_resolved: "TRACK FOUND",
-  track_record_not_found: "TRACK NOT FOUND",
-}[event] || event.replace(/_/g, " ").toUpperCase());
+const EVENT_LABELS = {
+  channel_ready: "Channel Ready",
+  channel_resolve_failed: "Channel Resolve Failed",
+  channel_config_import_skipped: "Channel Config",
+  channel_config_imported: "Channel Config Restored",
+  channel_config_import_failed: "Channel Config Error",
+  channel_config_exported: "Channel Config Saved",
+  channel_added: "Channel Added",
+  index_cache_load_started: "Cache Load",
+  index_cache_loaded: "Cache Loaded",
+  index_cache_load_failed: "Cache Load Failed",
+  index_cache_save_started: "Cache Save",
+  index_cache_saved: "Cache Saved",
+  snapshot_import_failed: "Index Import Failed",
+  old_snapshots_deleted: "Old Snapshots Cleaned",
+  old_snapshot_cleanup_failed: "Snapshot Cleanup Failed",
+  index_started: "Index Started",
+  channel_index_started: "Channel Scan Started",
+  channel_index_completed: "Channel Scan Complete",
+  index_completed: "Index Complete",
+  index_failed: "Index Failed",
+  index_queued: "Index Queued",
+  queued_index_failed: "Queued Index Failed",
+  channel_index_failed: "Channel Index Failed",
+  search_local_started: "Local Search",
+  search_local_found: "Local Search Found",
+  search_cache_hit: "Search Cache Hit",
+  search_cache_miss: "Search Cache Miss",
+  telegram_search_started: "Telegram Search",
+  telegram_search_found: "Telegram Search Found",
+  telegram_search_not_found: "Telegram Search Not Found",
+  telegram_search_failed: "Telegram Search Failed",
+  track_record_resolved: "Track Record Restored",
+  track_record_not_found: "Track Record Missing",
+  stream_message_loaded: "Stream Message Loaded",
+  stream_message_failed: "Stream Message Failed",
+  telegram_file_dc_changed: "Telegram DC Changed",
+  telegram_file_chunk_failed: "Telegram File Chunk Failed",
+};
+
+const FIELD_LABELS = {
+  songs: "songs",
+  added: "new songs",
+  count: "items",
+  channels: "channels",
+  configured: "configured",
+  saved: "saved",
+  replaced: "replaced",
+  replacedSnapshots: "old snapshots",
+  messageId: "message",
+  title: "",
+  query: 'query "',
+  channel: "channel",
+  ref: "channel",
+  reason: "reason",
+  error: "error",
+  durationMs: "time",
+  checked: "checked",
+  total: "total",
+  filter: "type",
+  peerId: "",
+  trackId: "",
+  afterMessageId: "",
+  totalBytes: "library",
+  compressedBytes: "compressed",
+  bytes: "size",
+};
 
 const logEvent = (event, details = {}, error = false) => {
-  const fields = Object.entries(details).filter(([, v]) => v !== undefined && v !== null).map(([key, value]) => {
-    if (key === "totalBytes" || key === "compressedBytes" || key === "bytes") return formatBytes(Number(value) || 0);
-    if (key === "durationMs") return `${(Number(value) / 1000).toFixed(1)}s`;
-    if (key === "error") return String(value);
-    if (key === "title" || key === "query" || key === "channel" || key === "ref" || key === "reason") return String(value);
-    if (key === "songs" || key === "added" || key === "count" || key === "channels" || key === "configured" || key === "saved" || key === "replaced" || key === "replacedSnapshots" || key === "messageId") return `${key}: ${Number.isFinite(value) ? Number(value).toLocaleString() : value}`;
-    if (key === "peerId" || key === "trackId" || key === "afterMessageId") return null;
-    return `${key}: ${typeof value === "object" ? JSON.stringify(value) : value}`;
-  }).filter(Boolean);
-  const line = `[${eventTitle(event)}]${fields.length ? " " + fields.join(" · ") : ""}`;
+  const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\\b\\w/g, (ch) => ch.toUpperCase());
+  const fields = [];
+  for (const [key, value] of Object.entries(details)) {
+    if (value === undefined || value === null) continue;
+    const name = FIELD_LABELS[key] ?? key.replace(/([A-Z])/g, " $1").toLowerCase();
+    if (key === "peerId" || key === "trackId" || key === "afterMessageId") continue;
+    if (key === "durationMs") fields.push(`${name} ${(Number(value) / 1000).toFixed(1)}s`);
+    else if (["totalBytes", "compressedBytes", "bytes"].includes(key)) fields.push(`${name} ${formatBytes(Number(value) || 0)}`);
+    else if (typeof value === "number") fields.push(`${name} ${value.toLocaleString()}`);
+    else if (key === "query") fields.push(`query "${String(value)}"`);
+    else fields.push(`${name ? name + " " : ""}${String(value)}`);
+  }
+  const line = `[${label}]${fields.length ? " · " + fields.join(" · ") : ""}`;
   (error ? console.error : console.log)(line);
 };
 
 const logProgress = (label, current, total, extra = "") => {
-  if (!Number.isFinite(total) || total <= 0) return;
-  const percent = Math.min(100, Math.floor((current / total) * 100));
-  console.log(`[${label}] ${String(percent).padStart(3, " ")}% · ${formatBytes(current)} / ${formatBytes(total)}${extra ? " · " + extra : ""}`);
+  if (!Number.isFinite(total) || total <= 0) {
+    console.log(`[${label}] ${Number(current || 0).toLocaleString()} processed${extra ? " · " + extra : ""}`);
+    return;
+  }
+  const safeCurrent = Math.min(Math.max(0, current), total);
+  const percent = Math.min(100, Math.floor((safeCurrent / total) * 100));
+  console.log(`[${label}] ${String(percent).padStart(3, " ")}% · ${formatBytes(safeCurrent)} / ${formatBytes(total)}${extra ? " · " + extra : ""}`);
 };
 
 // The Telegram library can throw "Not connected" from its background loop while it reconnects.
@@ -132,12 +172,14 @@ export class TelegramSource {
     // The library logs idle secondary connections closing ("Disconnecting...", "connection closed") as
     // warnings. They are normal, so show errors only. Our own watchdog below reports real problems.
     this.client.setLogLevel("error");
-    console.log("[STARTUP] Connecting to Telegram…");
+    console.log("[Startup] Connecting to Telegram…");
     await this.client.connect();
+    console.log("[Startup] Verifying Telegram session…");
     if (!(await this.client.checkAuthorization())) {
       throw new Error("TG_SESSION is not logged in. Run `npm run login` again.");
     }
-    try { await this.client.getDialogs({ limit: 300 }); } catch {} // warms the entity cache for numeric ids
+    console.log("[Startup] Loading Telegram channel list…");
+    try { await this.client.getDialogs({ limit: 300 }); } catch (e) { logEvent("channel_dialog_warmup_failed", { error: e.message }, true); }
     await this.restoreSavedChannels();
     for (const ref of this.cfg.channels) {
       try {
@@ -147,13 +189,15 @@ export class TelegramSource {
       } catch (e) { logEvent("channel_resolve_failed", { channel: ref, error: e.message }, true); }
     }
     if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS or add one at /<ADDON_SECRET>/manage.");
+    console.log("[Startup] Checking local index cache…");
     await this.restoreSnapshot(); // pulls the saved index from Saved Messages if there is no local cache
     this.loadCache();
     this.ready = true;
     console.log(`[READY] Telegram connected · ${this.peers.size} channel(s) configured`);
     this._resolveReady();
-    this.indexAll().catch((e) => console.error("[INDEX ERROR]", e.message));
-    setInterval(() => this.indexAll().catch((e) => console.error("[INDEX ERROR]", e.message)),
+    this.indexAll().catch((e) => logEvent("index_failed", { error: e.message }, true));
+    console.log(`[Refresh Scheduled] Every ${this.cfg.refreshMinutes} minute(s)`);
+    setInterval(() => this.indexAll().catch((e) => logEvent("index_failed", { error: e.message }, true)),
       this.cfg.refreshMinutes * 60_000).unref();
     this.startWatchdog();
   }
@@ -289,6 +333,8 @@ export class TelegramSource {
   loadCache() {
     if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
     try {
+      const cacheBytes = fs.statSync(this.cacheFile).size;
+      logEvent("index_cache_load_started", { bytes: cacheBytes });
       const j = JSON.parse(fs.readFileSync(this.cacheFile, "utf8"));
       let skipped = 0;
       for (const r of j.records) {
@@ -312,10 +358,11 @@ export class TelegramSource {
     if (!this.cacheFile) return;
     try {
       fs.mkdirSync(this.cfg.dataDir, { recursive: true });
+      logEvent("index_cache_save_started", { songs: this.records.size });
       const tmp = this.cacheFile + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify({ records: [...this.records.values()], maxId: Object.fromEntries(this.maxId), totalBytes: this._bytes }));
       fs.renameSync(tmp, this.cacheFile);
-      logEvent("index_cache_saved", { songs: this.records.size, totalBytes: this._bytes });
+      logEvent("index_cache_saved", { songs: this.records.size, bytes: fs.statSync(this.cacheFile).size, totalBytes: this._bytes });
     } catch (e) {
       console.error("[CACHE ERROR] Could not save local index ·", e.message);
     }
@@ -354,10 +401,24 @@ export class TelegramSource {
           }
         },
       });
-      console.log("[IMPORT] Extracting compressed index…");
-      await pipeline(fs.createReadStream(gz), zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
+      console.log("[Import] Extracting downloaded index…");
+      const compressedSize = fs.statSync(gz).size;
+      let extractedInput = 0;
+      let lastExtractPercent = -1;
+      const extractMeter = new Transform({
+        transform(chunk, encoding, callback) {
+          extractedInput += chunk.length;
+          const percent = compressedSize ? Math.floor((extractedInput / compressedSize) * 100) : 100;
+          if (percent !== lastExtractPercent && (percent === 100 || percent % 5 === 0)) {
+            lastExtractPercent = percent;
+            logProgress("Extract", extractedInput, compressedSize, "compressed data read");
+          }
+          callback(null, chunk);
+        },
+      });
+      await pipeline(fs.createReadStream(gz), extractMeter, zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
       this.snapshotSaved = true;
-      console.log("[IMPORT COMPLETE] Index restored · " + formatBytes(fs.statSync(this.cacheFile).size) + " extracted");
+      logEvent("snapshot_import_completed", { songs: this.records.size, bytes: fs.statSync(this.cacheFile).size });
     } catch (e) {
       logEvent("snapshot_import_failed", { error: e.message }, true);
       fs.rmSync(this.cacheFile, { force: true });
@@ -372,7 +433,7 @@ export class TelegramSource {
     const gz = this.cacheFile + ".gz";
     try {
       const rawBytes = fs.statSync(this.cacheFile).size;
-      console.log("[EXPORT] Compressing index · " + this.records.size.toLocaleString() + " songs · " + formatBytes(rawBytes));
+      logEvent("snapshot_export_started", { songs: this.records.size, bytes: rawBytes });
       let compressedInput = 0;
       let lastCompressPercent = -1;
       const meter = new Transform({
@@ -388,7 +449,7 @@ export class TelegramSource {
       });
       await pipeline(fs.createReadStream(this.cacheFile), meter, zlib.createGzip(), fs.createWriteStream(gz));
       const compressedBytes = fs.statSync(gz).size;
-      console.log("[EXPORT READY] Compressed index · " + formatBytes(compressedBytes));
+      logEvent("snapshot_export_ready", { compressedBytes });
       const old = await this.findSnapshots(); // looked up before sending, so the new copy is not in it
       let lastUploadPercent = -1;
       await this.client.sendFile("me", {
@@ -405,8 +466,9 @@ export class TelegramSource {
         },
       });
       this.snapshotSaved = true;
-      console.log("[UPLOAD COMPLETE] " + this.records.size.toLocaleString() + " songs · " + formatBytes(compressedBytes) + " saved to Telegram");
+      logEvent("snapshot_uploaded", { songs: this.records.size, compressedBytes });
       if (old.length) {
+        logEvent("old_snapshots_cleanup_started", { count: old.length });
         await this.client.deleteMessages("me", old.map((m) => m.id), { revoke: true })
           .then(() => logEvent("old_snapshots_deleted", { count: old.length }))
           .catch((e) => logEvent("old_snapshot_cleanup_failed", { error: e.message }, true));
@@ -421,21 +483,23 @@ export class TelegramSource {
    * newest one already indexed (minId), so refreshing a 200,000-song channel stays cheap.
    */
   async indexAll() {
-    if (this.indexing) { this.indexAgain = true; return; }
+    if (this.indexing) { this.indexAgain = true; logEvent("index_queued", { reason: "another scan is still running" }); return; }
     this.indexing = true;
     this.indexAgain = false;
     const startedAt = Date.now();
-    logEvent("index_started", { channels: this.peers.size, songs: this.records.size });
+    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: this.indexedOnce ? "incremental refresh" : "initial library scan" });
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
       const limit = this.cfg.indexLimit > 0 ? this.cfg.indexLimit : undefined;
       let added = 0;
       for (const [peerId, entity] of this.peers) {
         const minId = this.maxId.get(peerId) || 0;
-        logEvent("channel_index_started", { peerId, title: entity.title || entity.username || String(peerId), afterMessageId: minId });
+        logEvent("channel_index_started", { title: entity.title || entity.username || String(peerId), mode: minId ? "new messages only" : "full scan" });
         let newest = minId;
         let n = 0;
         for (const filter of filters) {
+          const filterName = filter instanceof Api.InputMessagesFilterMusic ? "music" : "documents";
+          console.log(`[Scan Phase] ${entity.title || entity.username || String(peerId)} · ${filterName}`);
           const iterator = this.client.iterMessages(entity, { filter, limit, minId, waitTime: 0.4 });
           let checkedMessages = 0;
           let lastPercent = -1;
@@ -446,22 +510,23 @@ export class TelegramSource {
               const percent = Math.min(100, Math.floor((checkedMessages / totalMessages) * 100));
               if (percent !== lastPercent && (percent === 100 || percent % 5 === 0)) {
                 lastPercent = percent;
-                console.log(`[SCAN] ${String(percent).padStart(3, " ")}% · ${checkedMessages.toLocaleString()} / ${totalMessages.toLocaleString()} messages checked · ${this.records.size.toLocaleString()} songs indexed`);
+                console.log(`[Scan Progress] ${String(percent).padStart(3, " ")}% · ${checkedMessages.toLocaleString()} / ${totalMessages.toLocaleString()} messages · ${this.records.size.toLocaleString()} songs indexed · ${filterName}`);
               }
-            } else if (checkedMessages % 5000 === 0) {
-              console.log(`[SCAN] ${checkedMessages.toLocaleString()} messages checked · ${this.records.size.toLocaleString()} songs indexed`);
+            } else if (checkedMessages % 1000 === 0) {
+              console.log(`[Scan Progress] ${checkedMessages.toLocaleString()} messages checked · ${this.records.size.toLocaleString()} songs indexed · ${filterName}`);
             }
             if (msg.id > newest) newest = msg.id;
             const rec = this.toRecord(msg, peerId);
             if (rec && !this.records.has(rec.id)) {
               this.addRecord(rec);
-              if (++n % 5000 === 0) console.log(`[INDEX] ${this.records.size.toLocaleString()} songs indexed so far`);
+              n++;
+              if (n % 1000 === 0) console.log(`[Index Progress] ${n.toLocaleString()} new songs found in this channel · ${this.records.size.toLocaleString()} total`);
             }
           }
         }
         this.maxId.set(peerId, newest);
         added += n;
-        logEvent("channel_index_completed", { peerId, added: n, totalSongs: this.records.size });
+        logEvent("channel_index_completed", { title: entity.title || entity.username || String(peerId), added: n, songs: this.records.size });
       }
       this.indexedOnce = true;
       this.saveCache();
@@ -500,8 +565,13 @@ export class TelegramSource {
   }
 
   async search(q) {
+    logEvent("search_local_started", { query: q, songs: this.records.size });
     let rows = this.searchLocal(q);
-    if (rows.length) return rows;
+    if (rows.length) {
+      logEvent("search_local_found", { query: q, count: rows.length });
+      return rows;
+    }
+    logEvent("telegram_search_started", { query: q, channels: this.peers.size });
     // Index may be incomplete or stale: ask Telegram's own search, cached 5 min.
     const key = normalize(q);
     const cached = this.liveCache.get(key);
@@ -511,11 +581,16 @@ export class TelegramSource {
       return cachedRows;
     }
     const found = [];
-    for (const [peerId, entity] of this.peers) {
-      for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
+    try {
+      for (const [peerId, entity] of this.peers) {
+        for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
         const rec = this.toRecord(msg, peerId);
-        if (rec) { this.addRecord(rec, false); found.push(rec.id); }
+          if (rec) { this.addRecord(rec, false); found.push(rec.id); }
+        }
       }
+    } catch (e) {
+      logEvent("telegram_search_failed", { query: q, error: e.message }, true);
+      throw e;
     }
     this.liveCache.set(key, { ids: found, at: Date.now() });
     logEvent(found.length ? "telegram_search_found" : "telegram_search_not_found", { query: q, count: found.length });
@@ -540,8 +615,15 @@ export class TelegramSource {
   async message(rec) {
     const c = this.msgCache.get(rec.id);
     if (c && Date.now() - c.at < 600_000) return c.msg;
-    const [msg] = await this.client.getMessages(this.peers.get(rec.peerId), { ids: [rec.msgId] });
-    if (!msg?.media) throw new Error("message gone");
+    let msg;
+    try {
+      [msg] = await this.client.getMessages(this.peers.get(rec.peerId), { ids: [rec.msgId] });
+      if (!msg?.media) throw new Error("Telegram message no longer contains audio");
+    } catch (e) {
+      logEvent("stream_message_failed", { title: rec.title, error: e.message }, true);
+      throw e;
+    }
+    logEvent("stream_message_loaded", { title: rec.title, size: rec.size });
     this.msgCache.set(rec.id, { msg, at: Date.now() });
     return msg;
   }
@@ -560,7 +642,12 @@ export class TelegramSource {
         res = await this.client.invokeWithSender(
           new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
       } catch (e) {
-        if (e.newDc) { sender = await this.client.getSender(e.newDc); continue; }
+        if (e.newDc) {
+          logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
+          sender = await this.client.getSender(e.newDc);
+          continue;
+        }
+        logEvent("telegram_file_chunk_failed", { title: rec.title, offset: off, error: e.message }, true);
         this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
         throw e;
       }

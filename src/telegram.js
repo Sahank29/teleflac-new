@@ -28,7 +28,13 @@ const EVENT_LABELS = {
   index_cache_load_failed: "Cache Load Failed",
   index_cache_save_started: "Cache Save",
   index_cache_saved: "Cache Saved",
+  snapshot_import_completed: "Index Import Complete",
   snapshot_import_failed: "Index Import Failed",
+  snapshot_export_started: "Index Export",
+  snapshot_export_ready: "Index Export Ready",
+  snapshot_uploaded: "Index Upload Complete",
+  old_snapshots_cleanup_started: "Snapshot Cleanup",
+  channel_dialog_warmup_failed: "Telegram Dialog Cache Warning",
   old_snapshots_deleted: "Old Snapshots Cleaned",
   old_snapshot_cleanup_failed: "Snapshot Cleanup Failed",
   index_started: "Index Started",
@@ -418,7 +424,7 @@ export class TelegramSource {
       });
       await pipeline(fs.createReadStream(gz), extractMeter, zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
       this.snapshotSaved = true;
-      logEvent("snapshot_import_completed", { songs: this.records.size, bytes: fs.statSync(this.cacheFile).size });
+      logEvent("snapshot_import_completed", { bytes: fs.statSync(this.cacheFile).size });
     } catch (e) {
       logEvent("snapshot_import_failed", { error: e.message }, true);
       fs.rmSync(this.cacheFile, { force: true });
@@ -584,7 +590,7 @@ export class TelegramSource {
     try {
       for (const [peerId, entity] of this.peers) {
         for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
-        const rec = this.toRecord(msg, peerId);
+          const rec = this.toRecord(msg, peerId);
           if (rec) { this.addRecord(rec, false); found.push(rec.id); }
         }
       }

@@ -72,7 +72,7 @@ const logProgress = (label, current, total, extra = "") => {
 
 // The Telegram library can throw "Not connected" from its background loop while it reconnects.
 // Log it instead of letting it take the whole service down; the watchdog handles the reconnect.
-process.on("unhandledRejection", (e) => console.error("unhandled rejection:", e?.message || e));
+process.on("unhandledRejection", (e) => console.error("[UNHANDLED ERROR]", e?.message || e));
 
 export class TelegramSource {
   constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
@@ -153,7 +153,7 @@ export class TelegramSource {
     console.log(`[READY] Telegram connected · ${this.peers.size} channel(s) configured`);
     this._resolveReady();
     this.indexAll().catch((e) => console.error("[INDEX ERROR]", e.message));
-    setInterval(() => this.indexAll().catch((e) => console.error("index error", e.message)),
+    setInterval(() => this.indexAll().catch((e) => console.error("[INDEX ERROR]", e.message)),
       this.cfg.refreshMinutes * 60_000).unref();
     this.startWatchdog();
   }
@@ -242,7 +242,7 @@ export class TelegramSource {
     catch (e) { this.cfg.channels = oldRefs; this.peers.delete(peerId); throw new Error(`Channel resolved but its configuration could not be saved: ${e.message}`); }
     logEvent("channel_added", { ref: channel, peerId, title: entity.title || entity.username || peerId });
     this.indexAgain = true;
-    this.indexAll().catch(e => console.error(JSON.stringify({ event: "channel_index_failed", ref: channel, error: e.message })));
+    this.indexAll().catch(e => logEvent("channel_index_failed", { ref: channel, error: e.message }, true));
     return { added: true, ref: channel, peerId, title: entity.title || entity.username || peerId };
   }
 
@@ -337,14 +337,27 @@ export class TelegramSource {
     if (!this.cacheFile || fs.existsSync(this.cacheFile)) return;
     const gz = this.cacheFile + ".gz";
     try {
-      logEvent("snapshot_import_started");
+      console.log("[IMPORT] Searching Telegram Saved Messages for the latest library index…");
       const [latest] = await this.findSnapshots();
-      if (!latest) { logEvent("snapshot_import_skipped", { reason: "no_snapshot_found" }); return; }
+      if (!latest) { console.log("[IMPORT] No saved index found · a full scan will be needed"); return; }
       fs.mkdirSync(this.cfg.dataDir, { recursive: true });
-      await this.client.downloadMedia(latest, { outputFile: gz });
+      const total = Number(latest.media?.document?.size || 0);
+      let lastPercent = -1;
+      await this.client.downloadMedia(latest, {
+        outputFile: gz,
+        progressCallback: (current, expected = total) => {
+          if (!expected) return;
+          const percent = Math.min(100, Math.floor((current / expected) * 100));
+          if (percent !== lastPercent && (percent === 100 || percent % 5 === 0)) {
+            lastPercent = percent;
+            logProgress("IMPORT", current, expected);
+          }
+        },
+      });
+      console.log("[IMPORT] Extracting compressed index…");
       await pipeline(fs.createReadStream(gz), zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
       this.snapshotSaved = true;
-      logEvent("snapshot_imported", { messageId: latest.id });
+      console.log("[IMPORT COMPLETE] Index restored · " + formatBytes(fs.statSync(this.cacheFile).size) + " extracted");
     } catch (e) {
       logEvent("snapshot_import_failed", { error: e.message }, true);
       fs.rmSync(this.cacheFile, { force: true });
@@ -358,22 +371,45 @@ export class TelegramSource {
     if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
     const gz = this.cacheFile + ".gz";
     try {
-      logEvent("snapshot_export_started", { songs: this.records.size, totalBytes: this._bytes });
-      await pipeline(fs.createReadStream(this.cacheFile), zlib.createGzip(), fs.createWriteStream(gz));
+      const rawBytes = fs.statSync(this.cacheFile).size;
+      console.log("[EXPORT] Compressing index · " + this.records.size.toLocaleString() + " songs · " + formatBytes(rawBytes));
+      let compressedInput = 0;
+      let lastCompressPercent = -1;
+      const meter = new Transform({
+        transform(chunk, encoding, callback) {
+          compressedInput += chunk.length;
+          const percent = Math.min(100, Math.floor((compressedInput / rawBytes) * 100));
+          if (percent !== lastCompressPercent && (percent === 100 || percent % 5 === 0)) {
+            lastCompressPercent = percent;
+            logProgress("EXPORT", compressedInput, rawBytes, "compressing");
+          }
+          callback(null, chunk);
+        },
+      });
+      await pipeline(fs.createReadStream(this.cacheFile), meter, zlib.createGzip(), fs.createWriteStream(gz));
       const compressedBytes = fs.statSync(gz).size;
-      logEvent("snapshot_export_ready", { compressedBytes });
+      console.log("[EXPORT READY] Compressed index · " + formatBytes(compressedBytes));
       const old = await this.findSnapshots(); // looked up before sending, so the new copy is not in it
+      let lastUploadPercent = -1;
       await this.client.sendFile("me", {
         file: gz,
         caption: `${SNAP_TAG} ${this.records.size} songs ${new Date().toISOString()}`,
         forceDocument: true,
+        progressCallback: (current, total = compressedBytes) => {
+          if (!total) return;
+          const percent = Math.min(100, Math.floor((current / total) * 100));
+          if (percent !== lastUploadPercent && (percent === 100 || percent % 5 === 0)) {
+            lastUploadPercent = percent;
+            logProgress("UPLOAD", current, total);
+          }
+        },
       });
       this.snapshotSaved = true;
-      logEvent("snapshot_uploaded", { songs: this.records.size, totalBytes: this._bytes, compressedBytes, replacedSnapshots: old.length });
+      console.log("[UPLOAD COMPLETE] " + this.records.size.toLocaleString() + " songs · " + formatBytes(compressedBytes) + " saved to Telegram");
       if (old.length) {
         await this.client.deleteMessages("me", old.map((m) => m.id), { revoke: true })
-          .then(() => console.log(JSON.stringify({ event: "old_snapshots_deleted", count: old.length })))
-          .catch((e) => console.error(JSON.stringify({ event: "old_snapshot_cleanup_failed", error: e.message })));
+          .then(() => logEvent("old_snapshots_deleted", { count: old.length }))
+          .catch((e) => logEvent("old_snapshot_cleanup_failed", { error: e.message }, true));
       }
     } finally {
       fs.rmSync(gz, { force: true });
@@ -444,7 +480,7 @@ export class TelegramSource {
       throw e;
     } finally {
       this.indexing = false;
-      if (this.indexAgain) { this.indexAgain = false; queueMicrotask(() => this.indexAll().catch(e => console.error(JSON.stringify({ event: "queued_index_failed", error: e.message })))); }
+      if (this.indexAgain) { this.indexAgain = false; queueMicrotask(() => this.indexAll().catch(e => logEvent("queued_index_failed", { error: e.message }, true))); }
     }
   }
 
@@ -471,7 +507,7 @@ export class TelegramSource {
     const cached = this.liveCache.get(key);
     if (cached && Date.now() - cached.at < 300_000) {
       const cachedRows = cached.ids.map(i => this.records.get(i)).filter(Boolean);
-      console.log(JSON.stringify({ event: cachedRows.length ? "search_cache_hit" : "search_cache_miss", query: q, count: cachedRows.length }));
+      logEvent(cachedRows.length ? "search_cache_hit" : "search_cache_miss", { query: q, count: cachedRows.length });
       return cachedRows;
     }
     const found = [];
@@ -482,7 +518,7 @@ export class TelegramSource {
       }
     }
     this.liveCache.set(key, { ids: found, at: Date.now() });
-    console.log(JSON.stringify({ event: found.length ? "telegram_search_found" : "telegram_search_not_found", query: q, count: found.length }));
+    logEvent(found.length ? "telegram_search_found" : "telegram_search_not_found", { query: q, count: found.length });
     return found.map((i) => this.records.get(i)).filter(Boolean);
   }
 
@@ -496,7 +532,7 @@ export class TelegramSource {
     const [msg] = await this.client.getMessages(entity, { ids: [Number(m[2])] });
     const rec = this.toRecord(msg, m[1]);
     if (rec) this.addRecord(rec);
-    console.log(JSON.stringify({ event: rec ? "track_record_resolved" : "track_record_not_found", trackId: id }));
+    logEvent(rec ? "track_record_resolved" : "track_record_not_found", { trackId: id });
     return rec;
   }
 

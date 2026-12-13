@@ -90,7 +90,7 @@ const FIELD_LABELS = {
 };
 
 const logEvent = (event, details = {}, error = false) => {
-  const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\\b\\w/g, (ch) => ch.toUpperCase());
+  const label = EVENT_LABELS[event] || event.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
   const fields = [];
   for (const [key, value] of Object.entries(details)) {
     if (value === undefined || value === null) continue;
@@ -108,12 +108,12 @@ const logEvent = (event, details = {}, error = false) => {
 
 const logProgress = (label, current, total, extra = "") => {
   if (!Number.isFinite(total) || total <= 0) {
-    console.log(`[${label}] ${Number(current || 0).toLocaleString()} processed${extra ? " · " + extra : ""}`);
+    console.log(`[${label[0] + label.slice(1).toLowerCase()} Progress] ${Number(current || 0).toLocaleString()} processed${extra ? " · " + extra : ""}`);
     return;
   }
   const safeCurrent = Math.min(Math.max(0, current), total);
   const percent = Math.min(100, Math.floor((safeCurrent / total) * 100));
-  console.log(`[${label}] ${String(percent).padStart(3, " ")}% · ${formatBytes(safeCurrent)} / ${formatBytes(total)}${extra ? " · " + extra : ""}`);
+  console.log(`[${label[0] + label.slice(1).toLowerCase()} Progress] ${String(percent).padStart(3, " ")}% · ${formatBytes(safeCurrent)} / ${formatBytes(total)}${extra ? " · " + extra : ""}`);
 };
 
 // The Telegram library can throw "Not connected" from its background loop while it reconnects.

@@ -440,13 +440,13 @@ export class TelegramSource {
       if (!latest) { logEvent("snapshot_import_skipped", { reason: "no saved index found; a full scan will be needed" }); return; }
       fs.mkdirSync(this.cfg.dataDir, { recursive: true });
       const total = Number(latest.media?.document?.size || 0);
-      let lastPercent = -1;
+      let lastPercent = 0;
       await this.client.downloadMedia(latest, {
         outputFile: gz,
         progressCallback: (current, expected = total) => {
           if (!expected) return;
           const percent = Math.min(100, Math.floor((current / expected) * 100));
-          if (percent !== lastPercent && (percent === 100 || percent % 5 === 0)) {
+          if ((percent >= lastPercent + 5 || percent === 100)) {
             lastPercent = percent;
             logProgress("IMPORT", current, expected);
           }
@@ -486,7 +486,7 @@ export class TelegramSource {
       const rawBytes = fs.statSync(this.cacheFile).size;
       logEvent("snapshot_export_started", { songs: this.records.size, bytes: rawBytes });
       let compressedInput = 0;
-      let lastCompressPercent = -1;
+      let lastCompressPercent = 0;
       const meter = new Transform({
         transform(chunk, encoding, callback) {
           compressedInput += chunk.length;
@@ -502,7 +502,7 @@ export class TelegramSource {
       const compressedBytes = fs.statSync(gz).size;
       logEvent("snapshot_export_ready", { compressedBytes });
       const old = await this.findSnapshots(); // looked up before sending, so the new copy is not in it
-      let lastUploadPercent = -1;
+      let lastUploadPercent = 0;
       await this.client.sendFile("me", {
         file: gz,
         caption: `${SNAP_TAG} ${this.records.size} songs ${new Date().toISOString()}`,

@@ -18,7 +18,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2kb" }));
   const log = (event, details = {}) => {
-    const label = event.replace(/_/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase());
+    const label = event.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     if (event === "search_started") {
       console.log(`[Search Started] ${details.query}`);
       return;

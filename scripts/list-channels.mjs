@@ -8,13 +8,13 @@ await client.connect();
 console.log("[Channels] Loading your chats…");
 const dialogs = await client.getDialogs({ limit: 200 });
 let count = 0;
-console.log("\\n[Available Channels]");
+console.log("\n[Available Channels]");
 for (const d of dialogs) {
   if (d.isChannel || d.isGroup) {
     count++;
     console.log(`  ${String(d.id).padEnd(16)} ${d.title}${d.entity?.username ? "  @" + d.entity.username : ""}`);
   }
 }
-console.log(`\\n[Complete] ${count.toLocaleString()} channel(s) and group(s) listed.`);
 await client.disconnect();
+console.log(`\n[Complete] ${count.toLocaleString()} channel(s) and group(s) listed.`);
 process.exit(0);

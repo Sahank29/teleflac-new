@@ -8,6 +8,9 @@ import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo } from "./
  *   get(id): Promise<Record|null>
  *   stream(id, start, end): AsyncIterable<Buffer>   (inclusive byte range)
  * Record: { id, title, artist, duration, fileName, mime, size }
+ *
+ * secret set   -> routes live under /<secret>/...            (private link)
+ * secret empty -> routes are open at /manifest.json, /search, /stream/:id   (OPEN_ACCESS=1)
  */
 export function createApp(source, { secret, mediaSecret, publicUrl, version = "1.0.0" }) {
   const app = express();
@@ -68,10 +71,8 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.get("/media/:id", media);
   app.head("/media/:id", media);
 
-  // ---- BitChord addon routes, all under the secret path segment ----
-  const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
-
-  app.get("/:secret/manifest.json", guard, (_req, res) => {
+  // ---- BitChord addon handlers ----
+  const manifest = (_req, res) => {
     // BitChord has no library screen for addons, so the song count goes in the name.
     // Shown only once the first full index pass is done (a partial count would mislead).
     const count = source.indexedOnce && source.size > 0
@@ -84,9 +85,9 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       allowDownloads: 1,
       checkValidLossless: 0,
     });
-  });
+  };
 
-  app.get("/:secret/search", guard, async (req, res) => {
+  const search = async (req, res) => {
     const q = String(req.query.q || "").slice(0, 200).trim();
     if (!q) return res.json({ tracks: [] });
     if (!(await waitReady(res))) return;
@@ -109,9 +110,9 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       console.error("search error", e.message);
       res.status(502).json({ tracks: [], error: "telegram unavailable" });
     }
-  });
+  };
 
-  app.get("/:secret/stream/:id", guard, async (req, res) => {
+  const streamInfo = async (req, res) => {
     if (!(await waitReady(res))) return;
     const rec = await source.get(req.params.id).catch(() => null);
     if (!rec) return notFound(res);
@@ -128,7 +129,20 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       encrypted: false,
       bitrate,
     });
-  });
+  };
+
+  if (secret) {
+    // Private mode: everything under the secret path segment.
+    const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
+    app.get("/:secret/manifest.json", guard, manifest);
+    app.get("/:secret/search", guard, search);
+    app.get("/:secret/stream/:id", guard, streamInfo);
+  } else {
+    // Open mode: plain links, no secret in the path.
+    app.get("/manifest.json", manifest);
+    app.get("/search", search);
+    app.get("/stream/:id", streamInfo);
+  }
 
   app.use((_req, res) => notFound(res));
   return app;

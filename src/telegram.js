@@ -755,7 +755,8 @@ export class TelegramSource {
             postCount++;
           }
         }
-        const averageViews = postCount ? viewTotal / postCount : 0;\n        this.channelAverageViews.set(String(peerId), averageViews);
+        const averageViews = postCount ? viewTotal / postCount : 0;
+        this.channelAverageViews.set(String(peerId), averageViews);
         // Second pass applies the rule consistently to old and new posts.
         const keep = new Set();
         let checked = 0;

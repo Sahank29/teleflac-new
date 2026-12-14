@@ -802,6 +802,17 @@ export class TelegramSource {
         this.saveCache();
         logEvent("channel_checkpoint_saved", { title, checked, songs: this.records.size, afterMessageId: newest });
 
+        // Render Free instances can restart with an empty local filesystem.
+        // Mirror each completed channel checkpoint to Telegram Saved Messages
+        // so a restart can restore the completed work instead of full-scanning it.
+        try {
+          await this.uploadSnapshot();
+          this.indexDirty = false;
+          logEvent("channel_checkpoint_remote_saved", { title, songs: this.records.size });
+        } catch (e) {
+          logEvent("channel_checkpoint_remote_save_failed", { title, error: e.message }, true);
+        }
+
         this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
         logEvent("channel_index_completed", { title, checked, added, songs: this.records.size, mode: previousMaxId ? "new posts only" : "initial full audio import" });
       }

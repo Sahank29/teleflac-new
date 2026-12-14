@@ -460,21 +460,29 @@ export class TelegramSource {
     const peerId = entry.peerId || [...this.peers.keys()].find(id => id === String(ref));
     if (!peerId) throw new Error("Could not resolve the configured channel.");
     const oldRefs = [...this.cfg.channels];
+    const oldModes = new Map(this.initialScanModes);
     this.cfg.channels = this.cfg.channels.filter(value => String(value).toLowerCase() !== String(entry.ref).toLowerCase());
+    this.initialScanModes.delete(String(peerId));
     try { await this.saveChannels(); }
-    catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
+    catch (e) {
+      this.cfg.channels = oldRefs;
+      this.initialScanModes = oldModes;
+      throw new Error(`Channel configuration could not be saved: ${e.message}`);
+    }
     this.peers.delete(String(peerId));
     this.maxId.delete(String(peerId));
-    this.initialScanModes.delete(String(peerId));
-    for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
+    let removedSongs = 0;
+    for (const [id, rec] of this.records) {
+      if (String(rec.peerId) === String(peerId)) { this.removeRecord(id); removedSongs++; }
+    }
     for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();
     this.saveCache();
     this.indexDirty = true;
     try { await this.uploadSnapshot(); this.indexDirty = false; }
     catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
-    logEvent("channel_removed", { channel: entry.ref, peerId, songs: this.records.size });
-    return { removed: true, ref: entry.ref, peerId, title: entry.title };
+    logEvent("channel_removed", { channel: entry.ref, peerId, removedSongs, songs: this.records.size });
+    return { removed: true, ref: entry.ref, peerId, title: entry.title, removedSongs, indexedSongsRemaining: this.records.size };
   }
 
   async addChannel(ref, initialMode = "all") {

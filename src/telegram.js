@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import crypto from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import { tokens, normalize, parseFileName, formatBytes } from "./util.js";
@@ -14,6 +15,42 @@ const MIMES = new Map(); // intern repeated mime strings: saves memory across 20
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 const CHANNELS_TAG = "teleflac-channels-v1"; // persistent channel configuration in Saved Messages
+
+const LOSSLESS_EXT = /\.(flac|wav|aiff?|alac)$/i;
+
+// Keeps vowel signs (\p{M}), which normalize() drops: "\u0915\u093f" and "\u0915\u093e" are different words.
+const keyText = (s) => String(s || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+
+/*
+ * THE DUPLICATE RULE. Two files are the same song when all three match:
+ *   1. title  - ignoring case, punctuation, "(From ...)" and a trailing "- EnVy" uploader tag
+ *   2. artist - the same names, in any order
+ *   3. length - within LENGTH_SLACK seconds
+ * Remix, Reprise, Live and similar stay in the title, so those versions are kept.
+ * A file with no length or title only matches a file with the same name and size.
+ */
+const LENGTH_SLACK = 2;
+const cleanTitle = (s) => String(s || "")
+  .replace(/[([]\s*from\b(?:[^()[\]]|\([^()]*\))*[)\]]/gi, " ")
+  .replace(/\s*-\s*envy\s*$/i, "");
+const cleanArtist = (s) => String(s || "").split(/[,;&/]/).map(keyText).filter(Boolean).sort();
+
+export function songKey(r) {
+  const title = keyText(cleanTitle(r.title));
+  const parts = r.duration && title
+    ? ["t", title, cleanArtist(r.artist)]
+    : ["f", r.fileName || r.id, r.size];
+  return crypto.createHash("md5").update(JSON.stringify(parts)).digest("base64"); // short, to save memory
+}
+
+const sameLength = (a, b) => Math.abs((a.duration || 0) - (b.duration || 0)) <= LENGTH_SLACK;
+
+/** Lossless beats lossy, then the bigger file wins. */
+const isBetter = (a, b) => {
+  const la = LOSSLESS_EXT.test(a.fileName) || /flac|wav|aiff/.test(a.mime);
+  const lb = LOSSLESS_EXT.test(b.fileName) || /flac|wav|aiff/.test(b.mime);
+  return la !== lb ? la : (a.size || 0) > (b.size || 0);
+};
 
 const EVENT_LABELS = {
   unhandled_rejection: "Unhandled Error",
@@ -42,6 +79,7 @@ const EVENT_LABELS = {
   index_cache_load_started: "Cache Load",
   index_cache_loaded: "Cache Loaded",
   index_cache_load_failed: "Cache Load Failed",
+  duplicates_removed: "Duplicates Removed",
   index_cache_save_started: "Cache Save",
   index_cache_saved: "Cache Saved",
   index_cache_save_failed: "Cache Save Failed",
@@ -156,6 +194,7 @@ export class TelegramSource {
     this.indexing = false;
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
+    this.songs = new Map(); // songKey -> ids kept under it (each a clearly different length)
     this._bytes = 0; // combined size of all indexed songs
     this.indexDirty = false; // true when search/get adds a record not yet saved to the snapshot
     this.peers = new Map(); // peerId -> input entity
@@ -184,14 +223,45 @@ export class TelegramSource {
     return this._bytes;
   }
 
-  /** Add or replace a record and keep the running total correct. */
+  /**
+   * The only way into the index, so the duplicate rule applies to scans, searches, old links and the cache.
+   * A better copy replaces the one already indexed. Returns true only for a song that is new to the index.
+   */
   addRecord(rec, replace = true) {
     const old = this.records.get(rec.id);
     if (old && !replace) return false;
+    const copies = this.copiesOf(rec).filter((c) => c.id !== rec.id);
+    if (copies.some((c) => !isBetter(rec, c))) return false;
+    for (const c of copies) this.removeRecord(c.id);
+    if (old) this.removeRecord(old.id);
+    const key = songKey(rec);
     this.records.set(rec.id, rec);
-    this._bytes += (rec.size || 0) - (old?.size || 0);
+    this.songs.set(key, [...(this.songs.get(key) || []), rec.id]);
+    this._bytes += rec.size || 0;
     this.indexDirty = true;
-    return true;
+    return !old && !copies.length;
+  }
+
+  removeRecord(id) {
+    const rec = this.records.get(id);
+    if (!rec) return;
+    this.records.delete(id);
+    const key = songKey(rec);
+    const rest = (this.songs.get(key) || []).filter((i) => i !== id);
+    if (rest.length) this.songs.set(key, rest);
+    else this.songs.delete(key);
+    this._bytes -= rec.size || 0;
+    this.indexDirty = true;
+  }
+
+  /** Indexed records that the duplicate rule says are this same song. */
+  copiesOf(rec) {
+    return (this.songs.get(songKey(rec)) || []).map((id) => this.records.get(id)).filter((c) => sameLength(c, rec));
+  }
+
+  /** The indexed copy of this song (the record itself, or the duplicate that was kept). */
+  keptCopy(rec) {
+    return this.records.get(rec.id) || this.copiesOf(rec)[0] || null;
   }
 
   async start() {
@@ -379,16 +449,16 @@ export class TelegramSource {
       const cacheBytes = fs.statSync(this.cacheFile).size;
       logEvent("index_cache_load_started", { bytes: cacheBytes });
       const j = JSON.parse(fs.readFileSync(this.cacheFile, "utf8"));
-      let skipped = 0;
+      let loaded = 0;
       for (const r of j.records) {
-        if (this.peers.has(r.peerId)) this.records.set(r.id, r);
-        else skipped++;
+        if (!this.peers.has(r.peerId)) continue;
+        loaded++;
+        this.addRecord(r);
       }
-      // Older snapshots lack totalBytes; also recount if configured channels caused records to be skipped.
-      this._bytes = !skipped && Number.isFinite(j.totalBytes)
-        ? j.totalBytes
-        : [...this.records.values()].reduce((n, r) => n + (r.size || 0), 0);
-      this.indexDirty = false;
+      const removed = loaded - this.records.size;
+      // Removed duplicates make the index dirty, so the cleaned copy is saved and uploaded after this scan.
+      this.indexDirty = removed > 0;
+      if (removed) logEvent("duplicates_removed", { count: removed, songs: this.records.size });
       for (const [k, v] of Object.entries(j.maxId || {})) if (this.peers.has(k)) this.maxId.set(k, v);
       this.indexedOnce = this.records.size > 0;
       logEvent("index_cache_loaded", { songs: this.records.size, totalBytes: this._bytes });
@@ -403,7 +473,27 @@ export class TelegramSource {
       fs.mkdirSync(this.cfg.dataDir, { recursive: true });
       logEvent("index_cache_save_started", { songs: this.records.size });
       const tmp = this.cacheFile + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify({ records: [...this.records.values()], maxId: Object.fromEntries(this.maxId), totalBytes: this._bytes }));
+      // Written in small batches: one JSON.stringify of the whole index ran the server out of memory.
+      const fd = fs.openSync(tmp, "w");
+      try {
+        let batch = [];
+        let sep = "";
+        const flush = () => {
+          if (!batch.length) return;
+          fs.writeFileSync(fd, sep + batch.join(","));
+          sep = ",";
+          batch = [];
+        };
+        fs.writeFileSync(fd, '{"records":[');
+        for (const r of this.records.values()) {
+          batch.push(JSON.stringify(r));
+          if (batch.length === 1000) flush();
+        }
+        flush();
+        fs.writeFileSync(fd, `],"maxId":${JSON.stringify(Object.fromEntries(this.maxId))},"totalBytes":${this._bytes}}`);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, this.cacheFile);
       logEvent("index_cache_saved", { songs: this.records.size, bytes: fs.statSync(this.cacheFile).size, totalBytes: this._bytes });
     } catch (e) {
@@ -569,8 +659,7 @@ export class TelegramSource {
             }
             if (msg.id > newest) newest = msg.id;
             const rec = this.toRecord(msg, peerId);
-            if (rec && !this.records.has(rec.id)) {
-              this.addRecord(rec);
+            if (rec && !this.records.has(rec.id) && this.addRecord(rec)) {
               n++;
               if (n % 1000 === 0) console.log(`[Index Progress] ${n.toLocaleString()} new songs found in this channel · ${this.records.size.toLocaleString()} total`);
             }
@@ -637,7 +726,10 @@ export class TelegramSource {
       for (const [peerId, entity] of this.peers) {
         for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
           const rec = this.toRecord(msg, peerId);
-          if (rec) { this.addRecord(rec, false); found.push(rec.id); }
+          if (!rec) continue;
+          this.addRecord(rec, false);
+          const id = this.keptCopy(rec)?.id;
+          if (id && !found.includes(id)) found.push(id);
         }
       }
     } catch (e) {
@@ -660,7 +752,8 @@ export class TelegramSource {
     const rec = this.toRecord(msg, m[1]);
     if (rec) this.addRecord(rec);
     logEvent(rec ? "track_record_resolved" : "track_record_not_found", { trackId: id });
-    return rec;
+    // An old link to a removed duplicate is answered with the copy that was kept.
+    return rec && this.keptCopy(rec);
   }
 
   /** Fresh message each time: file references expire. Cached 10 min. */

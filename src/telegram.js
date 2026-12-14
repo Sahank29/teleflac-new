@@ -361,7 +361,7 @@ export class TelegramSource {
         logEvent("channel_ready", { channel: ref, title: entity.title || entity.username || String(entity.id), peerId: String(entity.id) });
       } catch (e) { logEvent("channel_resolve_failed", { channel: ref, error: e.message }, true); }
     }
-    if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS or add one at /<ADDON_SECRET>/manage.");
+    if (!this.peers.size) logEvent("startup_no_channels", { reason: "No channels are configured; the protected manager remains available so a channel can be added." });
     logEvent("startup_checking_cache");
     await this.restoreSnapshot(); // pulls the saved index from Saved Messages if there is no local cache
     await this.loadCache();

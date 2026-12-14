@@ -501,7 +501,7 @@ export class TelegramSource {
   /** Remove index entries only; Telegram messages and audio files are never deleted. */
   async deleteIndexed(ids) {
     if (this.indexing) throw new Error("Wait for the current scan to finish before changing the index.");
-    const unique = [...new Set((ids || []).map(String))].slice(0, 5000);
+    const unique = [...new Set((ids || []).map(String))];
     let removed = 0;
     for (const id of unique) {
       if (this.records.has(id)) { this.removeRecord(id); removed++; }

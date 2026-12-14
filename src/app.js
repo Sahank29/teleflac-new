@@ -261,30 +261,104 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
         snapshotSaved: Boolean(source.snapshotSaved),
       });
     });
-    app.get("/:secret/admin/songs", guard, (req, res) => {
+    const channelIndex = () => {
+      const channels = source.listChannels?.() || [];
+      return { channels, byPeer: new Map(channels.map(c => [String(c.peerId), c])) };
+    };
+    const songRowsFor = (req) => {
       const q = String(req.query.q || "").trim().toLowerCase().slice(0, 200);
       const format = String(req.query.format || "all").toLowerCase().slice(0, 12);
       const peerId = String(req.query.source || "").slice(0, 100);
-      const sort = String(req.query.sort || "title");
-      const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
-      const limit = Math.max(10, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+      const minSize = Math.max(0, Number(req.query.minSize) || 0);
+      const maxSize = Math.max(0, Number(req.query.maxSize) || 0);
+      const minDuration = Math.max(0, Number(req.query.minDuration) || 0);
+      const maxDuration = Math.max(0, Number(req.query.maxDuration) || 0);
+      const { channels, byPeer } = channelIndex();
       const rows = [];
       for (const r of source.records?.values?.() || []) {
         const info = formatInfo(r.fileName, r.mime);
         const ext = String(info.ext || "other").toLowerCase();
+        const channel = byPeer.get(String(r.peerId));
+        const sourceName = channel?.title || channel?.ref || String(r.peerId);
         if (format !== "all" && (format === "other" ? ["flac","aac","wav","aif","aiff","mp3","opus","ogg","m4a","wma"].includes(ext) : ext !== format)) continue;
         if (peerId && String(r.peerId) !== peerId) continue;
-        const hay = [r.title, r.artist, r.fileName, r.id, r.peerId].join(" ").toLowerCase();
+        const size = Number(r.size) || 0, duration = Number(r.duration) || 0;
+        if ((minSize && size < minSize) || (maxSize && size > maxSize)) continue;
+        if ((minDuration && duration < minDuration) || (maxDuration && duration > maxDuration)) continue;
+        const album = String(r.album || "");
+        const hay = [r.title, r.artist, album, r.fileName, r.id, r.msgId, r.peerId, sourceName].join(" ").toLowerCase();
         if (q && !hay.includes(q)) continue;
-        const channel = source.listChannels?.().find(c => String(c.peerId) === String(r.peerId));
-        rows.push({ id:r.id, title:r.title || "Untitled", artist:r.artist || "", fileName:r.fileName || "", format:ext, mime:r.mime || "", size:Number(r.size)||0, duration:Number(r.duration)||0, peerId:String(r.peerId), source:channel?.title || channel?.ref || String(r.peerId), msgId:r.msgId });
+        rows.push({ id:r.id, title:r.title || "Untitled", artist:r.artist || "", album, fileName:r.fileName || "", format:ext, mime:r.mime || "", size, duration, peerId:String(r.peerId), source:sourceName, msgId:r.msgId, indexedAt:r.indexedAt || null });
       }
+      const sort = String(req.query.sort || "title");
+      const cmpText = (a,b,k) => String(a[k]||"").localeCompare(String(b[k]||""));
       if (sort === "size") rows.sort((a,b)=>b.size-a.size);
       else if (sort === "duration") rows.sort((a,b)=>b.duration-a.duration);
-      else if (sort === "newest") rows.sort((a,b)=>b.msgId-a.msgId);
-      else rows.sort((a,b)=>(a.title+" "+a.artist).localeCompare(b.title+" "+b.artist));
-      const total=rows.length, pages=Math.max(1,Math.ceil(total/limit));
-      res.set("Cache-Control","no-store").json({ songs:rows.slice((page-1)*limit,page*limit), total, page, pages, limit, formats:["all","flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff","other"], sources:source.listChannels?.().map(c=>({peerId:String(c.peerId),title:c.title||c.ref})) || [] });
+      else if (sort === "newest") rows.sort((a,b)=>(Number(b.msgId)||0)-(Number(a.msgId)||0));
+      else if (sort === "oldest") rows.sort((a,b)=>(Number(a.msgId)||0)-(Number(b.msgId)||0));
+      else if (sort === "artist") rows.sort((a,b)=>cmpText(a,b,"artist")||cmpText(a,b,"title"));
+      else if (sort === "filename") rows.sort((a,b)=>cmpText(a,b,"fileName"));
+      else rows.sort((a,b)=>cmpText(a,b,"title")||cmpText(a,b,"artist"));
+      return { rows, channels };
+    };
+    app.get("/:secret/admin/songs", guard, (req, res) => {
+      const { rows, channels } = songRowsFor(req);
+      const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
+      const limit = Math.max(10, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+      const total = rows.length, pages = Math.max(1, Math.ceil(total / limit));
+      res.set("Cache-Control","no-store").json({
+        songs:rows.slice((page-1)*limit,page*limit), total, page, pages, limit,
+        formats:["all","flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff","other"],
+        sources:channels.map(c=>({peerId:String(c.peerId),title:c.title||c.ref}))
+      });
+    });
+    app.get("/:secret/admin/songs/:id", guard, (req, res) => {
+      const rec = source.records?.get(decodeURIComponent(req.params.id));
+      if (!rec) return res.status(404).json({ error: "Song is not in the current index." });
+      const channel = channelIndex().byPeer.get(String(rec.peerId));
+      const info = formatInfo(rec.fileName, rec.mime);
+      res.set("Cache-Control","no-store").json({
+        id:rec.id,title:rec.title||"Untitled",artist:rec.artist||"",album:rec.album||"",
+        fileName:rec.fileName||"",mime:rec.mime||"",format:info.ext,size:Number(rec.size)||0,
+        duration:Number(rec.duration)||0,peerId:String(rec.peerId),source:channel?.title||channel?.ref||String(rec.peerId),
+        msgId:rec.msgId,telegramMessageUrl:channel?.username&&rec.msgId?("https://t.me/"+channel.username+"/"+rec.msgId):null,
+        indexed:true,streamEndpoint:"stream/"+encodeURIComponent(rec.id)
+      });
+    });
+    app.post("/:secret/admin/songs/:id/test", guard, async (req, res) => {
+      const id = decodeURIComponent(req.params.id);
+      const rec = source.records?.get(id);
+      if (!rec) return res.status(404).json({ ok:false, error:"Song is not indexed." });
+      if (!source.ready) return res.status(503).json({ ok:false, error:"Telegram is not connected." });
+      try {
+        let bytes = 0;
+        const end = Math.max(0, Math.min((Number(rec.size)||1)-1, 65535));
+        for await (const chunk of source.stream(id, 0, end)) {
+          bytes += chunk.length;
+          if (bytes >= 65536) break;
+        }
+        const ok = bytes > 0;
+        log(ok ? "playback_head_checked" : "playback_error", { title:rec.title, artist:rec.artist, bytesSent:bytes, reason:ok?"playback probe passed":"Telegram returned no audio bytes" }, !ok);
+        res.set("Cache-Control","no-store").json({ok,bytesTested:bytes,checkedRange:"0-"+Math.max(0,bytes-1),message:ok?"Telegram returned audio bytes; stream is reachable.":"No audio bytes were returned."});
+      } catch(e) {
+        log("playback_error",{title:rec.title,artist:rec.artist,error:e.message},true);
+        res.status(502).json({ok:false,error:e.message});
+      }
+    });
+    app.get("/:secret/admin/duplicates", guard, (_req, res) => {
+      const groups = new Map();
+      for (const r of source.records?.values?.() || []) {
+        const title = String(r.title||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+        const artist = String(r.artist||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+        if (!title || title === "untitled") continue;
+        const duration = Number(r.duration)||0, size = Number(r.size)||0;
+        const key = [title,artist,duration,size].join("|");
+        const list = groups.get(key)||[];
+        list.push({id:r.id,title:r.title||"",artist:r.artist||"",fileName:r.fileName||"",size,duration,peerId:String(r.peerId),msgId:r.msgId});
+        groups.set(key,list);
+      }
+      const duplicates = [...groups.values()].filter(g=>g.length>1).map(songs=>({confidence:"metadata + duration + exact size",songs}));
+      res.set("Cache-Control","no-store").json({groups:duplicates.slice(0,500),totalGroups:duplicates.length,totalEntries:duplicates.reduce((n,g)=>n+g.songs.length,0),note:"Candidates only. No entries are removed automatically."});
     });
     app.delete("/:secret/admin/songs", guard, async (req, res) => {
       try {

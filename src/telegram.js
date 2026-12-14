@@ -744,21 +744,48 @@ export class TelegramSource {
         const title = entity.title || entity.username || String(peerId);
         logEvent("channel_index_started", { title, mode: "full popularity scan" });
         // First pass computes the channel-specific mean using audio posts only.
+        // It used to be silent for the entire first pass, which can take a long time on large
+        // channels. Estimate progress against the newest Telegram message ID and report both
+        // passes so a full popularity scan never appears frozen.
         let viewTotal = 0;
         let postCount = 0;
         let newest = 0;
+        let latestMessageId = 0;
+        try {
+          const latest = await this.client.getMessages(entity, { limit: 1 });
+          latestMessageId = Number(latest?.[0]?.id || 0);
+        } catch (e) {
+          logEvent("channel_scan_progress_estimate_unavailable", { title, error: e.message }, true);
+        }
+        let lastCountPercent = -1;
+        let lastCountedId = -1;
+        const reportCountProgress = (msgId, force = false) => {
+          const percent = latestMessageId > 0
+            ? Math.max(0, Math.min(100, Math.floor(((latestMessageId - msgId) / latestMessageId) * 100)))
+            : null;
+          if (force || (percent !== null && percent >= lastCountPercent + 5) ||
+              (percent === null && postCount > 0 && postCount % 1000 === 0 && postCount !== lastCountedId)) {
+            if (percent !== null) lastCountPercent = percent;
+            lastCountedId = postCount;
+            console.log(`[Scan Progress] ${title} · pass 1/2 · ${percent === null ? "counting" : percent + "%"} scanned · ${postCount.toLocaleString()} audio posts counted (calculating channel average)`);
+          }
+        };
+        reportCountProgress(latestMessageId, true);
         const countedMessages = new Set();
         for (const filter of filters) {
           const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
           for await (const msg of iterator) {
             if (msg.id > newest) newest = msg.id;
+            reportCountProgress(msg.id);
             if (countedMessages.has(msg.id) || !this.toRecord(msg, peerId)) continue;
             countedMessages.add(msg.id);
             viewTotal += Math.max(0, Number(msg.views) || 0);
             postCount++;
           }
         }
+        reportCountProgress(0, true);
         const averageViews = postCount ? viewTotal / postCount : 0;
+        console.log(`[Channel Scan Pass 1 Complete] ${title} · ${postCount.toLocaleString()} audio posts · average ${Math.round(averageViews).toLocaleString()} views`);
         this.channelAverageViews.set(String(peerId), averageViews);
         // Second pass applies the rule consistently to old and new posts.
         // postCount is the exact, de-duplicated number of audio posts discovered in pass one.

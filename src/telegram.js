@@ -838,7 +838,7 @@ export class TelegramSource {
       for (const [peerId, entity] of this.peers) {
         for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
           const rec = this.toRecord(msg, peerId);
-          if (!rec) continue;
+          if (!rec || !this.isPopularMessage(msg, peerId)) continue;
           this.addRecord(rec, false);
           const id = this.keptCopy(rec)?.id;
           if (id && !found.includes(id)) found.push(id);
@@ -869,7 +869,8 @@ export class TelegramSource {
     if (!entity) return null;
     const [msg] = await this.client.getMessages(entity, { ids: [Number(m[2])] });
     const rec = this.toRecord(msg, m[1]);
-    if (rec) this.addRecord(rec);
+    if (rec && this.isPopularMessage(msg, m[1])) this.addRecord(rec);
+    else if (rec) return null;
     logEvent(rec ? "track_record_resolved" : "track_record_not_found", { trackId: id });
     // An old link to a removed duplicate is answered with the copy that was kept.
     return rec && this.keptCopy(rec);

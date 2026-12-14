@@ -416,11 +416,19 @@ export class TelegramSource {
 
   listChannels() {
     return this.cfg.channels.map(ref => {
-      const value = String(ref);
-      const username = value.replace(/^@/, "").split("/").filter(Boolean).at(-1);
-      const peer = [...this.peers.values()].find(p =>
-        String(p.id) === value || (p.username && p.username.toLowerCase() === username.toLowerCase()));
-      return { ref, peerId: peer ? String(peer.id) : null, title: peer?.title || peer?.username || null };
+      const value = String(ref).trim();
+      const username = value.replace(/^@/, "").split("/").filter(Boolean).at(-1).toLowerCase();
+      const peer = [...this.peers.values()].find(p => {
+        // Telegram channel links use the -100… marked ID, while GramJS entity.id
+        // is the channel's raw positive ID. Compare both representations.
+        let markedId = "";
+        try { markedId = String(utils.getPeerId(p)); } catch {}
+        return String(p.id) === value || markedId === value ||
+          (p.username && p.username.toLowerCase() === username);
+      });
+      // Keep the internal entity ID here: indexed records and removeChannel use it.
+      const title = peer?.title || peer?.username || peer?.firstName || peer?.lastName || null;
+      return { ref, peerId: peer ? String(peer.id) : null, telegramId: peer ? String(utils.getPeerId(peer)) : value, title };
     });
   }
 
@@ -516,11 +524,23 @@ export class TelegramSource {
 
   async resolve(ref) {
     const r = String(ref).trim();
-    if (/^-?\d+$/.test(r)) return this.client.getEntity(Number(r));
+    if (/^-?\d+$/.test(r)) {
+      // Prefer the already-joined dialog: -100… channel IDs are not the same
+      // numeric value as GramJS entity.id, so getEntity(-100…) can miss them.
+      const dialogs = await this.client.getDialogs({ limit: 500 });
+      const hit = dialogs.find(d => {
+        const entity = d.entity || d;
+        let markedId = "";
+        try { markedId = String(utils.getPeerId(entity)); } catch {}
+        return markedId === r || String(entity.id) === r || String(d.id) === r;
+      });
+      if (hit) return hit.entity || hit;
+      return this.client.getEntity(Number(r));
+    }
     const m = /(?:t\.me\/|^@)([A-Za-z0-9_]+)/.exec(r);
     if (m) return this.client.getEntity(m[1]);
     const lower = r.toLowerCase();
-    const dialogs = await this.client.getDialogs({ limit: 300 });
+    const dialogs = await this.client.getDialogs({ limit: 500 });
     const hit = dialogs.find((d) => (d.title || "").toLowerCase() === lower);
     if (hit) return hit.entity;
     return this.client.getEntity(r);

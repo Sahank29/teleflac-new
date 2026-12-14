@@ -498,6 +498,54 @@ export class TelegramSource {
     return { removed: true, ref: entry.ref, peerId, title: entry.title, removedSongs, indexedSongsRemaining: this.records.size };
   }
 
+  /** Remove index entries only; Telegram messages and audio files are never deleted. */
+  async deleteIndexed(ids) {
+    if (this.indexing) throw new Error("Wait for the current scan to finish before changing the index.");
+    const unique = [...new Set((ids || []).map(String))].slice(0, 5000);
+    let removed = 0;
+    for (const id of unique) {
+      if (this.records.has(id)) { this.removeRecord(id); removed++; }
+    }
+    if (removed) {
+      this.liveCache.clear();
+      this.saveCache();
+      try { await this.uploadSnapshot(); this.indexDirty = false; }
+      catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
+      logEvent("index_entries_deleted", { removed, songs: this.records.size });
+    }
+    return { removed, indexedSongsRemaining: this.records.size };
+  }
+
+  /** Rebuild selected records from their original Telegram messages. */
+  async reindexRecords(ids) {
+    if (this.indexing) throw new Error("Wait for the current scan to finish before re-indexing.");
+    const unique = [...new Set((ids || []).map(String))].slice(0, 500);
+    let indexed = 0, missing = 0;
+    for (const id of unique) {
+      const rec = this.records.get(id);
+      if (!rec) { missing++; continue; }
+      const entity = this.peers.get(String(rec.peerId));
+      if (!entity) { missing++; continue; }
+      try {
+        const [msg] = await this.client.getMessages(entity, { ids: [Number(rec.msgId)] });
+        const fresh = this.toRecord(msg, rec.peerId);
+        if (fresh && this.addRecord(fresh)) indexed++;
+        else if (fresh && this.records.has(fresh.id)) indexed++;
+        else missing++;
+      } catch (e) {
+        logEvent("song_reindex_failed", { title: rec.title, error: e.message }, true);
+        missing++;
+      }
+    }
+    if (indexed) {
+      this.saveCache();
+      try { await this.uploadSnapshot(); this.indexDirty = false; }
+      catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
+    }
+    logEvent("songs_reindexed", { indexed, missing });
+    return { indexed, missing, indexedSongs: this.records.size };
+  }
+
   async addChannel(ref, initialMode = "all") {
     const channel = String(ref || "").trim();
     if (!channel || channel.length > 200) throw new Error("Invalid channel ID or username.");

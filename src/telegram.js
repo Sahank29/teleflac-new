@@ -418,17 +418,22 @@ export class TelegramSource {
     return this.cfg.channels.map(ref => {
       const value = String(ref).trim();
       const username = value.replace(/^@/, "").split("/").filter(Boolean).at(-1).toLowerCase();
+      let markedId = "";
       const peer = [...this.peers.values()].find(p => {
         // Telegram channel links use the -100… marked ID, while GramJS entity.id
         // is the channel's raw positive ID. Compare both representations.
-        let markedId = "";
-        try { markedId = String(utils.getPeerId(p)); } catch {}
-        return String(p.id) === value || markedId === value ||
-          (p.username && p.username.toLowerCase() === username);
+        let candidateMarkedId = "";
+        try { candidateMarkedId = String(utils.getPeerId(p)); } catch {}
+        if (String(p.id) === value || candidateMarkedId === value ||
+            (p.username && p.username.toLowerCase() === username)) {
+          markedId = candidateMarkedId;
+          return true;
+        }
+        return false;
       });
       // Keep the internal entity ID here: indexed records and removeChannel use it.
       const title = peer?.title || peer?.username || peer?.firstName || peer?.lastName || null;
-      return { ref, peerId: peer ? String(peer.id) : null, telegramId: peer ? String(utils.getPeerId(peer)) : value, title };
+      return { ref, peerId: peer ? String(peer.id) : null, telegramId: markedId || value, title };
     });
   }
 

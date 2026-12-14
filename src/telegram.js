@@ -746,6 +746,25 @@ export class TelegramSource {
         const previousMaxId = Number(this.maxId.get(String(peerId)) || 0);
         let newest = previousMaxId;
         let checked = 0;
+        let latestMessageId = 0;
+        try {
+          const latest = await this.client.getMessages(entity, { limit: 1 });
+          latestMessageId = Number(latest?.[0]?.id || 0);
+        } catch (e) {
+          logEvent("channel_scan_progress_estimate_unavailable", { title, error: e.message }, true);
+        }
+        const scanSpan = Math.max(1, latestMessageId - previousMaxId);
+        let lastPercent = -1;
+        const reportProgress = (msgId, force = false) => {
+          const percent = latestMessageId > 0
+            ? Math.max(0, Math.min(100, Math.floor(((latestMessageId - msgId) / scanSpan) * 100)))
+            : 0;
+          if (force || percent >= lastPercent + 5) {
+            lastPercent = percent;
+            this.scanProgress = { active: true, channel: title, pass: 1, percent, checked, total: 0, message: previousMaxId ? "Scanning newly posted audio" : "Building initial audio index" };
+            console.log(`[Scan Progress] ${title} · ${percent}% scanned · ${checked.toLocaleString()} audio posts indexed in this pass`);
+          }
+        };
         const seen = new Set();
         this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0, message: previousMaxId ? "Checking new audio posts" : "Building initial channel index" };
         logEvent("channel_index_started", { title, mode: previousMaxId ? "new posts only" : "initial full audio import", afterMessageId: previousMaxId });
@@ -756,6 +775,7 @@ export class TelegramSource {
             if (!msg?.id || seen.has(msg.id)) continue;
             seen.add(msg.id);
             newest = Math.max(newest, Number(msg.id) || 0);
+            reportProgress(Number(msg.id) || 0);
             const rec = this.toRecord(msg, peerId);
             if (!rec) continue;
             checked++;
@@ -767,8 +787,9 @@ export class TelegramSource {
             }
           }
         }
+        reportProgress(0, true);
         this.maxId.set(String(peerId), newest);
-        this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: checked, message: "Channel scan complete" };
+        this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
         logEvent("channel_index_completed", { title, checked, added, songs: this.records.size, mode: previousMaxId ? "new posts only" : "initial full audio import" });
       }
       this.indexedOnce = true;

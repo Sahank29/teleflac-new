@@ -153,9 +153,9 @@ test("cache restoration streams large record arrays and preserves metadata", asy
   const writer = make();
   for (let i = 1; i <= 2500; i++) {
     writer.addRecord({
-      id: \`9_\${i}\`, peerId: "9", msgId: i, title: \`Track \${i}\`,
-      artist: "Test Artist", duration: 180, fileName: \`track-\${i}.flac\`,
-      mime: "audio/flac", size: i, hay: \`track \${i} test artist\`,
+      id: "9_" + i, peerId: "9", msgId: i, title: "Track " + i,
+      artist: "Test Artist", duration: 180, fileName: "track-" + i + ".flac",
+      mime: "audio/flac", size: i, hay: "track " + i + " test artist",
     });
   }
   writer.maxId.set("9", 2500);

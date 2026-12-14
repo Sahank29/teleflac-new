@@ -761,14 +761,28 @@ export class TelegramSource {
         const averageViews = postCount ? viewTotal / postCount : 0;
         this.channelAverageViews.set(String(peerId), averageViews);
         // Second pass applies the rule consistently to old and new posts.
+        // postCount is the exact, de-duplicated number of audio posts discovered in pass one.
         const keep = new Set();
         let checked = 0;
+        let lastScanPercent = -1;
+        const reportScanProgress = (force = false) => {
+          const percent = postCount ? Math.min(100, Math.floor((checked / postCount) * 100)) : 100;
+          if (force || percent >= lastScanPercent + 5) {
+            lastScanPercent = percent;
+            console.log(`[Scan Progress] ${title} · ${percent}% scanned (${checked.toLocaleString()} / ${postCount.toLocaleString()} audio posts)`);
+          }
+        };
+        reportScanProgress(true);
+        const scannedMessages = new Set();
         for (const filter of filters) {
           const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
           for await (const msg of iterator) {
-            checked++;
+            if (scannedMessages.has(msg.id)) continue;
             const rec = this.toRecord(msg, peerId);
             if (!rec) continue;
+            scannedMessages.add(msg.id);
+            checked++;
+            reportScanProgress();
             const views = Math.max(0, Number(msg.views) || 0);
             const likes = (msg.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
             if (likes > 5 || views > averageViews) {
@@ -781,6 +795,7 @@ export class TelegramSource {
             }
           }
         }
+        reportScanProgress(true);
         for (const [id, rec] of this.records) {
           if (String(rec.peerId) === String(peerId) && !keep.has(id)) {
             this.removeRecord(id);

@@ -258,7 +258,8 @@ export class TelegramSource {
     // defaults to a temp folder, and the index is also saved to / restored from Telegram Saved Messages.
     dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
     this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
-    this.maxId = new Map(); // peerId -> newest message id seen\n    this.channelAverageViews = new Map(); // peerId -> mean views across audio posts
+    this.maxId = new Map(); // peerId -> newest message id seen
+    this.channelAverageViews = new Map(); // peerId -> mean views across audio posts
     this.indexing = false;
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
@@ -458,7 +459,8 @@ export class TelegramSource {
     try { await this.saveChannels(); }
     catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
     this.peers.delete(String(peerId));
-    this.maxId.delete(String(peerId));\n    this.channelAverageViews.delete(String(peerId));
+    this.maxId.delete(String(peerId));
+    this.channelAverageViews.delete(String(peerId));
     for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
     for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();

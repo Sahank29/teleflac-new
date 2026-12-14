@@ -232,14 +232,24 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     app.get("/:secret/manage", guard, (_req, res) => res.set("Cache-Control", "no-store").type("html").send(MANAGE_HTML));
     app.get("/:secret/admin/channels", guard, (_req, res) => {
       const songCounts = new Map();
-      for (const track of source.records?.values?.() || []) songCounts.set(String(track.peerId), (songCounts.get(String(track.peerId)) || 0) + 1);
-      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0 }));
+      const channelBytes = new Map();
+      for (const track of source.records?.values?.() || []) {
+        const key = String(track.peerId);
+        songCounts.set(key, (songCounts.get(key) || 0) + 1);
+        channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
+      }
+      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0, bytes: channelBytes.get(String(channel.peerId)) || 0 }));
       res.set("Cache-Control", "no-store").json({ channels, indexed: source.size });
     });
     app.get("/:secret/admin/stats", guard, (_req, res) => {
       const songCounts = new Map();
-      for (const track of source.records?.values?.() || []) songCounts.set(String(track.peerId), (songCounts.get(String(track.peerId)) || 0) + 1);
-      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0 }));
+      const channelBytes = new Map();
+      for (const track of source.records?.values?.() || []) {
+        const key = String(track.peerId);
+        songCounts.set(key, (songCounts.get(key) || 0) + 1);
+        channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
+      }
+      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0, bytes: channelBytes.get(String(channel.peerId)) || 0 }));
       res.set("Cache-Control", "no-store").json({
         indexedSongs: source.size, indexedBytes: source.totalBytes || 0, channels,
         ready: source.ready, telegramConnected: Boolean(source.client?.connected),

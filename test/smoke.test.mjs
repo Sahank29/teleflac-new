@@ -67,7 +67,7 @@ test("answers 503 + Retry-After instead of an empty result while Telegram is sti
 });
 
 
-test("total size is persisted, restored, and handles replaced records", () => {
+test("total size is persisted, restored, and handles replaced records", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "teleflac-test-"));
   const make = () => {
     const s = new TelegramSource({ channels: [], dataDir });
@@ -83,17 +83,17 @@ test("total size is persisted, restored, and handles replaced records", () => {
   a.saveCache();
   assert.equal(JSON.parse(fs.readFileSync(a.cacheFile, "utf8")).totalBytes, 170);
   const b = make();
-  b.loadCache();
+  await b.loadCache();
   assert.equal(b.size, 2);
   assert.equal(b.totalBytes, 170);
   const old = JSON.parse(fs.readFileSync(a.cacheFile, "utf8"));
   delete old.totalBytes;
   fs.writeFileSync(a.cacheFile, JSON.stringify(old));
   const c = make();
-  c.loadCache();
+  await c.loadCache();
   assert.equal(c.totalBytes, 170);
   const skipped = new TelegramSource({ channels: [], dataDir });
-  skipped.loadCache();
+  await skipped.loadCache();
   assert.equal(skipped.totalBytes, 0);
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
@@ -140,4 +140,30 @@ test("health endpoint reports ready state", async () => {
   assert.equal(j.ok, true);
   assert.equal(j.ready, true);
   assert.equal(j.indexed, 1);
+});
+
+
+test("cache restoration streams large record arrays and preserves metadata", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "teleflac-stream-cache-"));
+  const make = () => {
+    const s = new TelegramSource({ channels: [], dataDir });
+    s.peers.set("9", {});
+    return s;
+  };
+  const writer = make();
+  for (let i = 1; i <= 2500; i++) {
+    writer.addRecord({
+      id: \`9_\${i}\`, peerId: "9", msgId: i, title: \`Track \${i}\`,
+      artist: "Test Artist", duration: 180, fileName: \`track-\${i}.flac\`,
+      mime: "audio/flac", size: i, hay: \`track \${i} test artist\`,
+    });
+  }
+  writer.maxId.set("9", 2500);
+  writer.saveCache();
+  const restored = make();
+  await restored.loadCache();
+  assert.equal(restored.size, 2500);
+  assert.equal(restored.totalBytes, 2500 * 2501 / 2);
+  assert.equal(restored.maxId.get("9"), 2500);
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });

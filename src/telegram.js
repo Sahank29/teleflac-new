@@ -184,6 +184,74 @@ const logProgress = (label, current, total, extra = "") => {
 // Log it instead of letting it take the whole service down; the watchdog handles the reconnect.
 process.on("unhandledRejection", (e) => logEvent("unhandled_rejection", { error: e?.message || e }, true));
 
+
+/**
+ * Read the records array from the cache without materializing the full JSON document.
+ * Each record is parsed independently; only the small metadata suffix is buffered.
+ * The cache writer deliberately keeps "records" as the first property.
+ */
+async function forEachCachedRecord(file, onRecord) {
+  const marker = '{"records":[';
+  let prefix = "";
+  let inArray = false;
+  let item = "";
+  let objectDepth = 0;
+  let arrayDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let tail = "";
+  let finished = false;
+
+  for await (const chunk of fs.createReadStream(file, { encoding: "utf8" })) {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (!inArray) {
+        prefix += ch;
+        if (!marker.startsWith(prefix)) throw new Error("Unsupported or invalid index cache format");
+        if (prefix === marker) inArray = true;
+        continue;
+      }
+      if (finished) {
+        tail += ch;
+        continue;
+      }
+      if (!item) {
+        if (/\s/.test(ch) || ch === ",") continue;
+        if (ch === "]") {
+          finished = true;
+          continue;
+        }
+        if (ch !== "{") throw new Error("Invalid index cache record");
+        item = ch;
+        objectDepth = 1;
+        arrayDepth = 0;
+        inString = false;
+        escaped = false;
+        continue;
+      }
+
+      item += ch;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") objectDepth++;
+      else if (ch === "}") objectDepth--;
+      else if (ch === "[") arrayDepth++;
+      else if (ch === "]") arrayDepth--;
+      if (objectDepth === 0 && arrayDepth === 0) {
+        onRecord(JSON.parse(item));
+        item = "";
+      }
+    }
+  }
+  if (!inArray || !finished || item) throw new Error("Truncated index cache");
+  return JSON.parse('{"records":[]' + tail);
+}
+
 export class TelegramSource {
   constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
     // indexLimit 0 = no cap. dataDir caches the index on disk. With no persistent disk (Render free) it
@@ -293,7 +361,7 @@ export class TelegramSource {
     if (!this.peers.size) throw new Error("No usable channels. Check TG_CHANNELS or add one at /<ADDON_SECRET>/manage.");
     logEvent("startup_checking_cache");
     await this.restoreSnapshot(); // pulls the saved index from Saved Messages if there is no local cache
-    this.loadCache();
+    await this.loadCache();
     this.ready = true;
     logEvent("startup_ready", { channels: this.peers.size, songs: this.records.size });
     this._resolveReady();
@@ -443,26 +511,37 @@ export class TelegramSource {
     return this.cfg.dataDir ? path.join(this.cfg.dataDir, "index-v1.json") : "";
   }
 
-  loadCache() {
+  async loadCache() {
     if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
     try {
       const cacheBytes = fs.statSync(this.cacheFile).size;
       logEvent("index_cache_load_started", { bytes: cacheBytes });
-      const j = JSON.parse(fs.readFileSync(this.cacheFile, "utf8"));
+      let totalRecords = 0;
       let loaded = 0;
-      for (const r of j.records) {
-        if (!this.peers.has(r.peerId)) continue;
+      const j = await forEachCachedRecord(this.cacheFile, (r) => {
+        totalRecords++;
+        if (!this.peers.has(r.peerId)) return;
         loaded++;
         this.addRecord(r);
+      });
+      const duplicates = loaded - this.records.size;
+      const discarded = totalRecords - this.records.size;
+      for (const [k, v] of Object.entries(j.maxId || {})) {
+        if (this.peers.has(k)) this.maxId.set(k, v);
       }
-      const removed = loaded - this.records.size;
-      // Removed duplicates make the index dirty, so the cleaned copy is saved and uploaded after this scan.
-      this.indexDirty = removed > 0;
-      if (removed) logEvent("duplicates_removed", { count: removed, songs: this.records.size });
-      for (const [k, v] of Object.entries(j.maxId || {})) if (this.peers.has(k)) this.maxId.set(k, v);
+      // Recompute bytes while records stream in; never trust stale totals after deduplication.
+      this.indexDirty = discarded > 0;
+      if (duplicates) logEvent("duplicates_removed", { count: duplicates, songs: this.records.size });
       this.indexedOnce = this.records.size > 0;
       logEvent("index_cache_loaded", { songs: this.records.size, totalBytes: this._bytes });
     } catch (e) {
+      // Do not leave a partially restored index in memory if the cache is malformed.
+      this.records.clear();
+      this.songs.clear();
+      this.maxId.clear();
+      this._bytes = 0;
+      this.indexDirty = false;
+      this.indexedOnce = false;
       logEvent("index_cache_load_failed", { error: e.message }, true);
     }
   }

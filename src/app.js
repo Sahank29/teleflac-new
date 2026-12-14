@@ -1,6 +1,6 @@
 import express from "express";
 import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo, formatBytes } from "./util.js";
-
+ 
 /**
  * source must implement:
  *   ready: boolean, size: number
@@ -68,7 +68,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       }
     }
   };
-
+ 
   const base = (req) =>
     (publicUrl || `${req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
   const notFound = (res) => res.status(404).end();
@@ -80,10 +80,10 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     res.set("Retry-After", "10").status(503).json({ error: "starting" });
     return false;
   };
-
+ 
   app.get("/", (_req, res) => res.set("Cache-Control", "no-store").type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TeleFLAC</title><style>:root{color-scheme:dark;font:15px system-ui;background:#090d14;color:#e8eef8}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}.panel{width:min(560px,100%);background:#121a27;border:1px solid #29384d;border-radius:20px;padding:28px;box-shadow:0 20px 70px #0008}h1{font-size:27px;margin:0 0 5px}.muted{color:#9cabc0;margin:0 0 24px}.status{display:flex;align-items:center;gap:10px;padding:14px;background:#0b121e;border:1px solid #29384d;border-radius:12px;margin:18px 0}.dot{width:10px;height:10px;border-radius:50%;background:#e5a93d}.dot.ok{background:#45ce91}.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stat{padding:14px;background:#0b121e;border-radius:12px}.value{font-size:22px;font-weight:700}.label{font-size:12px;color:#9cabc0}.links{display:flex;gap:12px;flex-wrap:wrap;margin:18px 0 24px}a{color:#a9c9ff}form{border-top:1px solid #29384d;padding-top:20px}label{display:block;margin-bottom:9px;font-weight:600}input{width:100%;padding:13px;background:#0b121e;border:1px solid #394a63;border-radius:10px;color:white;font:inherit}button{margin-top:10px;padding:12px 17px;border:0;border-radius:10px;background:#dbeafe;color:#111827;font-weight:700;cursor:pointer}small{display:block;color:#9cabc0;margin-top:10px}</style></head><body><main class="panel"><h1>TeleFLAC</h1><p class="muted">Your Telegram-powered BitChord music source</p><div class="status"><span id="dot" class="dot"></span><span id="state">Checking service…</span></div><div class="stats"><div class="stat"><div id="songs" class="value">—</div><div class="label">Indexed songs</div></div><div class="stat"><div id="channels" class="value">—</div><div class="label">Configured channels</div></div></div><div class="links"><a href="/health">Health JSON</a></div><form id="manager"><label for="secret">Open channel manager</label><input id="secret" type="password" autocomplete="off" placeholder="Enter your current addon secret" required><button type="submit">Open manager</button><small>Your secret is used only to open the protected manager. Never share it in chat.</small></form></main><script>async function refresh(){try{const r=await fetch("/health",{cache:"no-store"});if(!r.ok)throw Error("HTTP "+r.status);const j=await r.json();document.querySelector("#dot").className="dot"+(j.ready?" ok":"");document.querySelector("#state").textContent=j.ready?"Service online · Telegram ready":"Service online · Telegram is starting";document.querySelector("#songs").textContent=Number(j.indexed||0).toLocaleString();document.querySelector("#channels").textContent=j.channels??"—"}catch(e){document.querySelector("#state").textContent="Health check failed: "+e.message}}refresh();setInterval(refresh,15000);document.querySelector("#manager").addEventListener("submit",e=>{e.preventDefault();const s=document.querySelector("#secret").value.trim();if(s)location.href="/"+encodeURIComponent(s)+"/manage"});</script></body></html>`));
   app.get("/health", (_req, res) => res.json({ ok: true, ready: source.ready, indexed: source.size, channels: source.listChannels?.().length ?? undefined }));
-
+ 
   // ---- audio bytes (signed, short-lived; the player sends no BitChord headers) ----
   const media = async (req, res) => {
     const id = req.params.id;
@@ -92,7 +92,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     const rec = await source.get(id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
     if (!rec) { log("playback_not_found", { reason: "track is not indexed" }); return notFound(res); }
     log("playback_started", { title: rec.title, artist: rec.artist, size: rec.size, range: req.headers.range || "full", method: req.method });
-
+ 
     const range = parseRange(req.headers.range, rec.size);
     if (range === "invalid") {
       log("playback_rejected", { title: rec.title, artist: rec.artist, reason: "invalid byte range" });
@@ -110,14 +110,14 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     });
     if (range) res.set("Content-Range", `bytes ${start}-${end}/${rec.size}`);
     if (req.method === "HEAD") { log("playback_head_checked", { title: rec.title, artist: rec.artist, size: end - start + 1 }); return res.end(); }
-
+ 
     let closed = false;
     let bytesSent = 0;
     let lastProgress = 0;
     const expectedBytes = end - start + 1;
     res.on("close", () => { if (!res.writableFinished) closed = true; });
     try {
-      for await (const chunk of source.stream(id, start, end)) {
+      for await (const chunk of source.stream(rec.id, start, end)) {
         if (closed) break;
         bytesSent += chunk.length;
         const percent = Math.min(100, Math.floor((bytesSent / expectedBytes) * 100));
@@ -151,7 +151,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   };
   app.get("/media/:id", media);
   app.head("/media/:id", media);
-
+ 
   // ---- BitChord addon handlers ----
   const manifest = (_req, res) => {
     // BitChord has no library screen for addons, so the song count goes in the name.
@@ -168,7 +168,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       checkValidLossless: 0,
     });
   };
-
+ 
   const search = async (req, res) => {
     const q = String(req.query.q || "").slice(0, 200).trim();
     if (!q) return res.json({ tracks: [] });
@@ -195,7 +195,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       res.status(502).json({ tracks: [], error: "telegram unavailable" });
     }
   };
-
+ 
   const streamInfo = async (req, res) => {
     if (!(await waitReady(res))) return;
     const rec = await source.get(req.params.id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
@@ -215,7 +215,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       bitrate,
     });
   };
-
+ 
   if (secret) {
     const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
     app.get("/:secret/manage", guard, (_req, res) => res.set("Cache-Control", "no-store").type("html").send(MANAGE_HTML));
@@ -237,7 +237,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     app.get("/search", search);
     app.get("/stream/:id", streamInfo);
   }
-
+ 
   app.use((err, req, res, next) => {
     log("request_failed", { method: req.method, status: err.status || 500, error: err.message }, true);
     if (res.headersSent) return next(err);
@@ -246,7 +246,8 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   app.use((_req, res) => notFound(res));
   return app;
 }
-
+ 
 const MANAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Telegram Music · Channels</title><style>
 :root{color-scheme:dark;font:15px system-ui;background:#0b0d12;color:#edf0f7}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}.panel{width:min(620px,100%);background:#141923;border:1px solid #293244;border-radius:18px;padding:24px;box-shadow:0 18px 60px #0007}h1{font-size:22px;margin:0 0 6px}.sub{color:#9ba8bb;margin:0 0 24px}.field{display:flex;gap:10px;flex-wrap:wrap}input{flex:1;min-width:220px;background:#0d121b;border:1px solid #354158;border-radius:10px;color:#fff;padding:13px}button{border:0;border-radius:10px;background:#dce7ff;color:#111827;font-weight:700;padding:0 18px;min-height:44px;cursor:pointer}button:disabled{opacity:.5}.status{min-height:24px;color:#a8c7ff;margin:12px 0}ul{list-style:none;padding:0;margin:18px 0 0}li{padding:12px 0;border-top:1px solid #293244;overflow-wrap:anywhere}.meta{color:#8f9bb0;font-size:13px;margin-top:3px}.count{color:#b8c5d9;font-size:13px;margin-top:18px}</style></head><body><main class="panel"><h1>Telegram Music · Channel manager</h1><p class="sub">Add a Telegram channel or group to your indexed music library.</p><form id="add" class="field"><input id="channel" name="channel" placeholder="-1001234567890, @username, or t.me link" required maxlength="200"><button id="submit">Add channel</button></form><div id="status" class="status" role="status"></div><h2>Configured channels</h2><ul id="channels"><li>Loading…</li></ul><div id="count" class="count"></div></main><script>
 const list=document.querySelector("#channels"),status=document.querySelector("#status"),count=document.querySelector("#count"),button=document.querySelector("#submit");async function refresh(){const r=await fetch("./admin/channels");if(!r.ok)throw new Error("Could not load channel list ("+r.status+")");const j=await r.json();list.replaceChildren();for(const c of j.channels){const li=document.createElement("li"),name=document.createElement("div"),meta=document.createElement("div");name.textContent=c.title||c.ref;meta.className="meta";meta.textContent=c.ref+(c.peerId?" · "+c.peerId:"");li.append(name,meta);list.append(li)}if(!j.channels.length){const li=document.createElement("li");li.textContent="No channels configured";list.append(li)}count.textContent=j.channels.length+" channel(s) · "+Number(j.indexed||0).toLocaleString()+" indexed songs"}document.querySelector("#add").addEventListener("submit",async e=>{e.preventDefault();button.disabled=true;status.textContent="Resolving channel and saving configuration…";try{const r=await fetch("./admin/channels",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({channel:document.querySelector("#channel").value.trim()})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Could not add channel");status.textContent=j.added?"Added. Indexing has started.":"Already configured.";document.querySelector("#channel").value="";await refresh()}catch(err){status.textContent=err.message}finally{button.disabled=false}});refresh().catch(e=>{list.textContent=e.message});</script></body></html>`;
+ 

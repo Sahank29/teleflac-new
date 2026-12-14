@@ -260,6 +260,7 @@ export class TelegramSource {
     dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
     this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
     this.maxId = new Map(); // peerId -> newest message id seen
+    this.initialScanModes = new Map(); // peerId -> "all" | "popular"; removed after the first successful scan
     this.indexing = false;
     this.scanProgress = { active: false, channel: "", pass: 0, percent: 0, checked: 0, total: 0, message: "Waiting for first scan" };
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
@@ -326,7 +327,7 @@ export class TelegramSource {
 
   /** Indexed records that the duplicate rule says are this same song. */
   copiesOf(rec) {
-    return (this.songs.get(songKey(rec)) || []).map((id) => this.records.get(id)).filter((c) => sameLength(c, rec));
+    return (this.songs.get(songKey(rec)) || []).map((id) => this.records.get(id)).filter((c) => c && String(c.peerId) === String(rec.peerId) && sameLength(c, rec));
   }
 
   /** The indexed copy of this song (the record itself, or the duplicate that was kept). */
@@ -429,11 +430,14 @@ export class TelegramSource {
       const messages = await this.client.getMessages("me", { search: CHANNELS_TAG, limit: 20 });
       const saved = messages.find(m => (m.message || "").startsWith(CHANNELS_TAG));
       if (!saved) { logEvent("channel_config_import_skipped", { reason: "no_saved_config" }); return; }
-      const refs = JSON.parse((saved.message || "").slice(CHANNELS_TAG.length).trim());
-      if (!Array.isArray(refs)) throw new Error("saved channel config is not an array");
-      // Saved Messages is the authoritative manager state, including intentional removals.
+      const config = JSON.parse((saved.message || "").slice(CHANNELS_TAG.length).trim());
+      // Backward compatible with the original Saved Messages format (a plain string array).
+      const refs = Array.isArray(config) ? config : config?.channels;
+      if (!Array.isArray(refs)) throw new Error("saved channel config has no channels array");
       this.cfg.channels = refs.filter(ref => typeof ref === "string");
-      logEvent("channel_config_imported", { saved: refs.length, configured: this.cfg.channels.length });
+      this.initialScanModes = new Map(Object.entries(Array.isArray(config) ? {} : (config.initialScanModes || {}))
+        .filter(([peerId, mode]) => ["all", "popular"].includes(mode)));
+      logEvent("channel_config_imported", { saved: refs.length, configured: this.cfg.channels.length, pendingInitialModes: this.initialScanModes.size });
     } catch (e) { logEvent("channel_config_import_failed", { error: e.message }, true); }
   }
 
@@ -441,7 +445,7 @@ export class TelegramSource {
     logEvent("channel_config_save_started", { channels: this.cfg.channels.length });
     const messages = await this.client.getMessages("me", { search: CHANNELS_TAG, limit: 20 });
     const old = messages.filter(m => (m.message || "").startsWith(CHANNELS_TAG));
-    await this.client.sendMessage("me", { message: `${CHANNELS_TAG} ${JSON.stringify(this.cfg.channels)}` });
+    await this.client.sendMessage("me", { message: `${CHANNELS_TAG} ${JSON.stringify({ channels: this.cfg.channels, initialScanModes: Object.fromEntries(this.initialScanModes) })}` });
     if (old.length) await this.client.deleteMessages("me", old.map(m => m.id), { revoke: true });
     logEvent("channel_config_exported", { channels: this.cfg.channels.length, replaced: old.length });
   }
@@ -461,6 +465,7 @@ export class TelegramSource {
     catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
     this.peers.delete(String(peerId));
     this.maxId.delete(String(peerId));
+    this.initialScanModes.delete(String(peerId));
     for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
     for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();
@@ -472,7 +477,7 @@ export class TelegramSource {
     return { removed: true, ref: entry.ref, peerId, title: entry.title };
   }
 
-  async addChannel(ref) {
+  async addChannel(ref, initialMode = "all") {
     const channel = String(ref || "").trim();
     if (!channel || channel.length > 200) throw new Error("Invalid channel ID or username.");
     logEvent("channel_resolve_started", { channel });
@@ -482,12 +487,15 @@ export class TelegramSource {
       logEvent("channel_already_configured", { channel, title: entity.title || entity.username || peerId });
       return { added: false, ref: channel, peerId, title: entity.title || entity.username || peerId };
     }
+    if (!["all", "popular"].includes(initialMode)) throw new Error("Choose either all audio or popularity-filtered initial indexing.");
     const oldRefs = [...this.cfg.channels];
     this.cfg.channels.push(channel);
+    this.initialScanModes.set(peerId, initialMode);
     this.peers.set(peerId, entity);
     try { await this.saveChannels(); }
     catch (e) {
       this.cfg.channels = oldRefs;
+      this.initialScanModes.delete(peerId);
       this.peers.delete(peerId);
       logEvent("channel_config_save_failed", { channel, error: e.message }, true);
       throw new Error(`Channel resolved but its configuration could not be saved: ${e.message}`);
@@ -553,6 +561,9 @@ export class TelegramSource {
       });
       const duplicates = loaded - this.records.size;
       const discarded = totalRecords - this.records.size;
+      for (const [peerId, mode] of Object.entries(j.initialScanModes || {})) {
+        if (this.peers.has(peerId) && ["all", "popular"].includes(mode) && !this.initialScanModes.has(peerId)) this.initialScanModes.set(peerId, mode);
+      }
       for (const [k, v] of Object.entries(j.maxId || {})) {
         if (this.peers.has(k)) this.maxId.set(k, v);
       }
@@ -596,7 +607,7 @@ export class TelegramSource {
           if (batch.length === 1000) flush();
         }
         flush();
-        fs.writeFileSync(fd, `],"maxId":${JSON.stringify(Object.fromEntries(this.maxId))},"totalBytes":${this._bytes}}`);
+        fs.writeFileSync(fd, `],"maxId":${JSON.stringify(Object.fromEntries(this.maxId))},"initialScanModes":${JSON.stringify(Object.fromEntries(this.initialScanModes))},"totalBytes":${this._bytes}}`);
       } finally {
         fs.closeSync(fd);
       }
@@ -739,12 +750,14 @@ export class TelegramSource {
     let added = 0;
     let checkedTotal = 0;
     this.scanProgress = { active: true, channel: "", pass: 1, percent: 0, checked: 0, total: 0, message: "Starting incremental audio scan" };
-    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "incremental all-audio scan" });
+    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "incremental; new channels use their selected one-time initial mode" });
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
       for (const [peerId, entity] of this.peers) {
+        if (!this.peers.has(String(peerId))) continue;
         const title = entity.title || entity.username || String(peerId);
         const previousMaxId = Number(this.maxId.get(String(peerId)) || 0);
+        const initialMode = previousMaxId > 0 ? "all" : (this.initialScanModes.get(String(peerId)) || "all");
         let newest = previousMaxId;
         let checked = 0;
         let latestMessageId = 0;
@@ -756,55 +769,88 @@ export class TelegramSource {
         }
         const scanSpan = Math.max(1, latestMessageId - previousMaxId);
         let lastPercent = -1;
-        const reportProgress = (msgId, force = false) => {
+        const reportProgress = (msgId, pass = 1, force = false) => {
           const percent = latestMessageId > 0
             ? Math.max(0, Math.min(100, Math.floor(((latestMessageId - msgId) / scanSpan) * 100)))
             : 0;
           if (force || percent >= lastPercent + 5) {
             lastPercent = percent;
-            this.scanProgress = { active: true, channel: title, pass: 1, percent, checked, total: 0, message: previousMaxId ? "Scanning newly posted audio" : "Building initial audio index" };
-            console.log(`[Scan Progress] ${title} · ${percent}% scanned · ${checked.toLocaleString()} audio posts indexed in this pass`);
+            this.scanProgress = { active: true, channel: title, pass, percent, checked, total: 0,
+              message: pass === 1 && initialMode === "popular" ? "Calculating average views for initial popularity filter" :
+                previousMaxId ? "Scanning newly posted audio without filters" : "Building initial audio index" };
+            console.log(`[Scan Progress] ${title} · ${percent}% scanned · pass ${pass} · ${checked.toLocaleString()} audio posts processed`);
           }
         };
+        this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0,
+          message: initialMode === "popular" && previousMaxId === 0 ? "Calculating average views for initial popularity filter" :
+            previousMaxId ? "Checking new audio posts" : "Building initial channel index" };
+        logEvent("channel_index_started", { title, mode: previousMaxId ? "new posts only; all audio" : `initial ${initialMode} import`, afterMessageId: previousMaxId });
+
+        let averageViews = 0;
+        let postCount = 0;
+        if (previousMaxId === 0 && initialMode === "popular") {
+          const counted = new Set();
+          let viewTotal = 0;
+          for (const filter of filters) {
+            if (!this.peers.has(String(peerId))) break;
+            for await (const msg of this.client.iterMessages(entity, { filter, waitTime: 0.4 })) {
+              if (!this.peers.has(String(peerId))) break;
+              if (!msg?.id) continue;
+              newest = Math.max(newest, Number(msg.id) || 0);
+              reportProgress(Number(msg.id) || 0, 1);
+              if (counted.has(msg.id) || !this.toRecord(msg, peerId)) continue;
+              counted.add(msg.id);
+              viewTotal += Math.max(0, Number(msg.views) || 0);
+              postCount++;
+            }
+          }
+          averageViews = postCount ? viewTotal / postCount : 0;
+          logEvent("channel_popularity_baseline_ready", { title, audioPosts: postCount, averageViews: Math.round(averageViews), rule: "likes > 5 OR views > channel average" });
+        }
+
         const seen = new Set();
-        this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0, message: previousMaxId ? "Checking new audio posts" : "Building initial channel index" };
-        logEvent("channel_index_started", { title, mode: previousMaxId ? "new posts only" : "initial full audio import", afterMessageId: previousMaxId });
         for (const filter of filters) {
+          if (!this.peers.has(String(peerId))) break;
           const options = { filter, waitTime: 0.4 };
           if (previousMaxId > 0) options.minId = previousMaxId;
           for await (const msg of this.client.iterMessages(entity, options)) {
+            if (!this.peers.has(String(peerId))) break;
             if (!msg?.id || seen.has(msg.id)) continue;
             seen.add(msg.id);
             newest = Math.max(newest, Number(msg.id) || 0);
-            reportProgress(Number(msg.id) || 0);
+            reportProgress(Number(msg.id) || 0, initialMode === "popular" && previousMaxId === 0 ? 2 : 1);
             const rec = this.toRecord(msg, peerId);
             if (!rec) continue;
             checked++;
             checkedTotal++;
+            if (previousMaxId === 0 && initialMode === "popular") {
+              const views = Math.max(0, Number(msg.views) || 0);
+              const likes = (msg.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
+              if (!(likes > 5 || views > averageViews)) continue;
+              rec.views = views;
+              rec.likes = likes;
+            }
             if (this.addRecord(rec)) added++;
             if (checked % 100 === 0) {
-              this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked, total: 0, message: "Adding all audio posts without popularity filtering" };
+              this.scanProgress = { active: true, channel: title, pass: initialMode === "popular" && previousMaxId === 0 ? 2 : 1, percent: 0, checked, total: 0, message: "Indexing eligible audio posts" };
               console.log(`[Scan Progress] ${title} · ${checked.toLocaleString()} audio posts checked · ${this.records.size.toLocaleString()} songs indexed`);
             }
           }
         }
-        // Advance the high-water mark to the latest Telegram message, not merely
-        // the newest audio message. This prevents empty/non-audio-only channels
-        // from being full-scanned on every refresh.
+
+        // If the channel was removed during this scan, do not recreate its records or checkpoint.
+        if (!this.peers.has(String(peerId))) {
+          logEvent("channel_scan_skipped_removed", { title, peerId });
+          continue;
+        }
         newest = Math.max(newest, latestMessageId);
-        reportProgress(0, true);
+        reportProgress(0, initialMode === "popular" && previousMaxId === 0 ? 2 : 1, true);
         this.maxId.set(String(peerId), newest);
+        this.initialScanModes.delete(String(peerId));
         this.indexedOnce = true;
-
-        // Persist the completed channel's records and high-water mark together.
-        // If the process stops during a later channel, completed channels resume
-        // incrementally instead of being imported from their beginning.
         this.saveCache();
-        logEvent("channel_checkpoint_saved", { title, checked, songs: this.records.size, afterMessageId: newest });
-
-        // Render Free instances can restart with an empty local filesystem.
-        // Mirror each completed channel checkpoint to Telegram Saved Messages
-        // so a restart can restore the completed work instead of full-scanning it.
+        await this.saveChannels();
+        logEvent("channel_checkpoint_saved", { title, checked, songs: this.records.size, afterMessageId: newest, initialMode });
         try {
           await this.uploadSnapshot();
           this.indexDirty = false;
@@ -812,9 +858,10 @@ export class TelegramSource {
         } catch (e) {
           logEvent("channel_checkpoint_remote_save_failed", { title, error: e.message }, true);
         }
-
-        this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
-        logEvent("channel_index_completed", { title, checked, added, songs: this.records.size, mode: previousMaxId ? "new posts only" : "initial full audio import" });
+        this.scanProgress = { active: true, channel: title, pass: initialMode === "popular" && previousMaxId === 0 ? 2 : 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
+        logEvent("channel_index_completed", { title, checked, added, songs: this.records.size,
+          mode: previousMaxId ? "new posts only; all audio" : `initial ${initialMode} import`,
+          averageViews: initialMode === "popular" && previousMaxId === 0 ? Math.round(averageViews) : undefined });
       }
       this.indexedOnce = true;
       this.saveCache();

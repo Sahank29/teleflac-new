@@ -613,6 +613,7 @@ export class TelegramSource {
       id: `${peerId}_${msg.id}`,
       peerId,
       msgId: msg.id,
+      date: Number(msg.date) || 0,
       title: (audio?.title || parsed.title || fileName || "Untitled").trim(),
       artist: (audio?.performer || parsed.artist || "").trim(),
       duration: audio?.duration || 0,

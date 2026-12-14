@@ -242,65 +242,34 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       res.set("Cache-Control", "no-store").json({ channels, indexed: source.size });
     });
     app.get("/:secret/admin/stats", guard, (_req, res) => {
-      const songCounts = new Map();
-      const channelBytes = new Map();
-      for (const track of source.records?.values?.() || []) {
-        const key = String(track.peerId);
-        songCounts.set(key, (songCounts.get(key) || 0) + 1);
-        channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
+      try {
+        const songCounts = new Map();
+        const channelBytes = new Map();
+        for (const track of source.records?.values?.() || []) {
+          const key = String(track.peerId);
+          songCounts.set(key, (songCounts.get(key) || 0) + 1);
+          channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
+        }
+        const channels = source.listChannels().map(channel => ({
+          ...channel,
+          songs: songCounts.get(String(channel.peerId)) || 0,
+          bytes: channelBytes.get(String(channel.peerId)) || 0
+        }));
+        res.set("Cache-Control", "no-store").json({
+          indexedSongs: source.size, indexedBytes: source.totalBytes || 0, channels,
+          ready: source.ready, telegramConnected: Boolean(source.client?.connected),
+          uptimeMs: Date.now() - traffic.startedAt, streamRequests: traffic.streamRequests,
+          completedStreams: traffic.completedStreams, interruptedStreams: traffic.interruptedStreams,
+          uniqueSongsStreamed: traffic.uniqueTrackIds.size, bytesServed: traffic.bytesServed,
+          searchRequests: traffic.searchRequests, recent: traffic.recent,
+          scan: source.scanProgress || { active: false, percent: 0, message: "No scan status" },
+          snapshotSaved: Boolean(source.snapshotSaved)
+        });
+      } catch (e) {
+        log("manager_stats_failed", { error: e.message }, true);
+        res.status(500).json({ error: "Stats calculation failed: " + e.message });
       }
-      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0, bytes: channelBytes.get(String(channel.peerId)) || 0 }));
-      res.set("Cache-Control", "no-store").json({
-        indexedSongs: source.size, indexedBytes: source.totalBytes || 0, channels,
-        ready: source.ready, telegramConnected: Boolean(source.client?.connected),
-        uptimeMs: Date.now() - traffic.startedAt, streamRequests: traffic.streamRequests,
-        completedStreams: traffic.completedStreams, interruptedStreams: traffic.interruptedStreams,
-        uniqueSongsStreamed: traffic.uniqueTrackIds.size, bytesServed: traffic.bytesServed,
-        searchRequests: traffic.searchRequests, recent: traffic.recent,
-        scan: source.scanProgress || { active: false, percent: 0, message: "No scan status" },
-        snapshotSaved: Boolean(source.snapshotSaved),
-      });
     });
-    const channelIndex = () => {
-      const channels = source.listChannels?.() || [];
-      return { channels, byPeer: new Map(channels.map(c => [String(c.peerId), c])) };
-    };
-    const songRowsFor = (req) => {
-      const q = String(req.query.q || "").trim().toLowerCase().slice(0, 200);
-      const format = String(req.query.format || "all").toLowerCase().slice(0, 12);
-      const peerId = String(req.query.source || "").slice(0, 100);
-      const minSize = Math.max(0, Number(req.query.minSize) || 0);
-      const maxSize = Math.max(0, Number(req.query.maxSize) || 0);
-      const minDuration = Math.max(0, Number(req.query.minDuration) || 0);
-      const maxDuration = Math.max(0, Number(req.query.maxDuration) || 0);
-      const { channels, byPeer } = channelIndex();
-      const rows = [];
-      for (const r of source.records?.values?.() || []) {
-        const info = formatInfo(r.fileName, r.mime);
-        const ext = String(info.ext || "other").toLowerCase();
-        const channel = byPeer.get(String(r.peerId));
-        const sourceName = channel?.title || channel?.ref || String(r.peerId);
-        if (format !== "all" && (format === "other" ? ["flac","aac","wav","aif","aiff","mp3","opus","ogg","m4a","wma"].includes(ext) : ext !== format)) continue;
-        if (peerId && String(r.peerId) !== peerId) continue;
-        const size = Number(r.size) || 0, duration = Number(r.duration) || 0;
-        if ((minSize && size < minSize) || (maxSize && size > maxSize)) continue;
-        if ((minDuration && duration < minDuration) || (maxDuration && duration > maxDuration)) continue;
-        const album = String(r.album || "");
-        const hay = [r.title, r.artist, album, r.fileName, r.id, r.msgId, r.peerId, sourceName].join(" ").toLowerCase();
-        if (q && !hay.includes(q)) continue;
-        rows.push({ id:r.id, title:r.title || "Untitled", artist:r.artist || "", album, fileName:r.fileName || "", format:ext, mime:r.mime || "", size, duration, peerId:String(r.peerId), source:sourceName, msgId:r.msgId, indexedAt:r.indexedAt || null });
-      }
-      const sort = String(req.query.sort || "title");
-      const cmpText = (a,b,k) => String(a[k]||"").localeCompare(String(b[k]||""));
-      if (sort === "size") rows.sort((a,b)=>b.size-a.size);
-      else if (sort === "duration") rows.sort((a,b)=>b.duration-a.duration);
-      else if (sort === "newest") rows.sort((a,b)=>(Number(b.msgId)||0)-(Number(a.msgId)||0));
-      else if (sort === "oldest") rows.sort((a,b)=>(Number(a.msgId)||0)-(Number(b.msgId)||0));
-      else if (sort === "artist") rows.sort((a,b)=>cmpText(a,b,"artist")||cmpText(a,b,"title"));
-      else if (sort === "filename") rows.sort((a,b)=>cmpText(a,b,"fileName"));
-      else rows.sort((a,b)=>cmpText(a,b,"title")||cmpText(a,b,"artist"));
-      return { rows, channels };
-    };
     app.get("/:secret/admin/songs", guard, (req, res) => {
       const { rows, channels } = songRowsFor(req);
       const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
@@ -452,7 +421,7 @@ const managerAdminBase=location.pathname.replace(/\\/manage\\/?$/,"")+"/admin/";
 async function api(path,opts={}){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{const r=await fetch(new URL(managerAdminBase+path,location.origin),{cache:"no-store",...opts,signal:controller.signal});let j={};try{j=await r.json()}catch{}if(!r.ok)throw Error(j.error||"Request failed ("+r.status+")");return j}catch(e){if(e.name==="AbortError")throw Error("Manager API timed out. The server is busy; try Refresh again.");throw e}finally{clearTimeout(timer)}}
 function tab(id){const target=document.getElementById(id);if(!target||!target.classList.contains("view"))return;$(".tab[data-tab]").forEach(x=>{const active=x.dataset.tab===id;x.classList.toggle("active",active);x.setAttribute("aria-selected",active?"true":"false")});$(".view").forEach(x=>x.classList.toggle("active",x===target));if(id==="library")loadSongs();if(id==="sources")renderChannels();if(id==="activity"&&stats)events(stats.recent,$("#allActivity"));}document.querySelector(".tabs")?.addEventListener("click",e=>{const button=e.target.closest("button[data-tab]");if(!button)return;e.preventDefault();tab(button.dataset.tab)});$("[data-goto]").forEach(x=>x.addEventListener("click",e=>{e.preventDefault();tab(x.dataset.goto)}));
 function events(items,target){target.replaceChildren();if(!items?.length){target.textContent="No activity recorded during this process uptime.";return}for(const e of items){const d=document.createElement("div");d.className="event";const t=document.createElement("div");t.textContent=(e.type||"event").replace(/_/g," ")+(e.title?" · "+e.title:"")+(e.artist?" — "+e.artist:"")+(e.query?' · "'+e.query+'"':"")+(e.bytes?" · "+fmt(e.bytes):"");const tm=document.createElement("div");tm.className="time";tm.textContent=e.at?new Date(e.at).toLocaleString():"";d.append(t,tm);target.append(d)}}
-function renderChannels(){const root=$("#channels"),q=$("#sourceSearch").value.toLowerCase().trim();let rows=channels.filter(c=>(c.title||c.ref||"").toLowerCase().includes(q)||String(c.ref||"").toLowerCase().includes(q)||String(c.peerId||"").includes(q));rows.sort($("#sourceSort").value==="name"?(a,b)=>(a.title||a.ref).localeCompare(b.title||b.ref):(a,b)=>(b.songs||0)-(a.songs||0));$("#sourceLabel").textContent="("+channels.length+")";root.replaceChildren();if(!rows.length){const e=document.createElement("div");e.className="empty";e.textContent=channels.length?"No sources match your search.":"No sources configured. Add your first Telegram channel above.";root.append(e);return}for(const c of rows){const card=document.createElement("article");card.className="channel";const name=document.createElement("div");name.className="channelname";name.textContent=c.title||c.ref;const ref=document.createElement("div");ref.className="ref";ref.textContent=c.ref+(c.peerId?" · "+c.peerId:"");const st=document.createElement("div");st.className="channelstats";const a=document.createElement("div"),b=document.createElement("div");a.innerHTML="<strong>"+num(c.songs)+"</strong><span>INDEXED SONGS</span>";b.innerHTML="<strong>"+fmt(c.bytes||0)+"</strong><span>INDEXED SIZE</span>";st.append(a,b);const btn=document.createElement("button");btn.className="danger";btn.textContent="Remove source";btn.onclick=async()=>{if(!confirm("Remove "+(c.title||c.ref)+" and delete its indexed tracks? Copies from other sources remain."))return;btn.disabled=true;try{const out=await api("channels/"+encodeURIComponent(c.peerId||c.ref),{method:"DELETE"});$("#addStatus").textContent="Removed source and "+num(out.removedSongs)+" indexed tracks.";await refresh()}catch(e){$("#addStatus").textContent=e.message;btn.disabled=false}};card.append(name,ref,st,btn);root.append(card)}}
+function renderChannels(){const root=$("#channels"),q=$("#sourceSearch").value.toLowerCase().trim();let rows=channels.filter(c=>(c.title||c.ref||"").toLowerCase().includes(q)||String(c.ref||"").toLowerCase().includes(q)||String(c.peerId||"").includes(q));rows.sort($("#sourceSort").value==="name"?(a,b)=>(a.title||a.ref).localeCompare(b.title||b.ref):(a,b)=>(b.songs||0)-(a.songs||0));$("#sourceLabel").textContent="("+channels.length+")";root.replaceChildren();if(!rows.length){const e=document.createElement("div");e.className="empty";e.textContent=channels.length?"No sources match your search.":"No sources configured. Add your first Telegram channel above.";root.append(e);return}for(const c of rows){const card=document.createElement("article");card.className="channel";const name=document.createElement("div");name.className="channelname";name.textContent=c.title||c.ref;const ref=document.createElement("div");ref.className="ref";ref.textContent=c.ref+(c.peerId?" · "+c.peerId:"");const st=document.createElement("div");st.className="channelstats";const a=document.createElement("div"),b=document.createElement("div");a.innerHTML="<strong>"+num(c.songs)+"</strong><span>INDEXED SONGS</span>";b.innerHTML="<strong>"+fmt(c.bytes||0)+"</strong><span>INDEXED SIZE</span>";st.append(a,b);const btn=document.createElement("button");btn.className="danger";btn.textContent="Remove source";btn.onclick=async()=>{if(!confirm("Remove "+(c.title||c.ref)+" and delete its indexed tracks? Copies from other sources remain."))return;btn.disabled=true;try{const out=await api("channels/"+encodeURIComponent(c.peerId||c.ref),{method:"DELETE"});$("#addStatus").textContent="Removed source and "+num(out.removedSongs)+" indexed tracks.";await refresh()}catch(e){$("#addStatus").textContent=e.message;btn.disabled=false}};const browse=document.createElement("button");browse.className="quiet";browse.textContent="View indexed songs";browse.onclick=()=>{tab("library");$("#songSource").value=String(c.peerId||"");resetSongPage()};const actions=document.createElement("div");actions.className="toolbar";actions.append(browse,btn);card.append(name,ref,st,actions);root.append(card)}}
 let songPage=1,songPages=1,songRows=[],selectedSongs=new Set(),songDebounce=null;
 function songQuery(){return new URLSearchParams({q:$("#songSearch").value,format:$("#songFormat").value,source:$("#songSource").value,sort:$("#songSort").value,minSize:String((Number($("#minSize").value)||0)*1024*1024),maxSize:String((Number($("#maxSize").value)||0)*1024*1024),minDuration:$("#minDuration").value,maxDuration:$("#maxDuration").value,page:String(songPage),limit:"50"}).toString()}
 function renderSongRows(){const root=$("#songRows");root.replaceChildren();if(!songRows.length){const e=document.createElement("div");e.className="empty";e.textContent="No indexed songs match these filters.";root.append(e);return}
@@ -471,7 +440,7 @@ $("#selectPage").onclick=()=>{for(const s of songRows)selectedSongs.add(s.id);lo
 $("#deleteSelected").onclick=async()=>{const ids=[...selectedSongs];if(!ids.length)return $("#songStatus").textContent="Select at least one song.";if(!confirm("Delete "+ids.length+" selected index entr"+(ids.length===1?"y":"ies")+"? Telegram messages and audio files will NOT be deleted."))return;try{const out=await api("songs",{method:"DELETE",headers:{"content-type":"application/json"},body:JSON.stringify({ids})});selectedSongs.clear();$("#songStatus").textContent="Deleted "+num(out.removed)+" index entries. Telegram files are untouched.";await loadSongs();await refresh()}catch(e){$("#songStatus").textContent=e.message}};
 $("#deleteFormat").onclick=async()=>{const f=$("#songFormat").value;if(f==="all"||f==="other")return $("#songStatus").textContent="Choose one specific audio format first.";if(!confirm("Delete every indexed "+f.toUpperCase()+" entry from all sources? Telegram files will NOT be deleted."))return;try{const out=await api("songs",{method:"DELETE",headers:{"content-type":"application/json"},body:JSON.stringify({format:f})});selectedSongs.clear();$("#songStatus").textContent="Deleted "+num(out.removed)+" "+f.toUpperCase()+" index entries. Telegram files are untouched.";await loadSongs();await refresh()}catch(e){$("#songStatus").textContent=e.message}};
 $("#reindexSelected").onclick=async()=>{const ids=[...selectedSongs];if(!ids.length)return $("#songStatus").textContent="Select songs to re-index.";try{const out=await api("songs/reindex",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ids})});$("#songStatus").textContent="Re-indexed "+num(out.indexed)+" songs; "+num(out.missing)+" unavailable.";await loadSongs();await refresh()}catch(e){$("#songStatus").textContent=e.message}};
-$("#exportSongsJson").onclick=async()=>{try{const params=new URLSearchParams({q:$("#songSearch").value,format:$("#songFormat").value,source:$("#songSource").value,sort:$("#songSort").value,minSize:String((Number($("#minSize").value)||0)*1024*1024),maxSize:String((Number($("#maxSize").value)||0)*1024*1024),minDuration:$("#minDuration").value,maxDuration:$("#maxDuration").value,page:"1",limit:"100"});let j=await api("songs?"+params);const all=[...j.songs];for(let p=2;p<=j.pages;p++){params.set("page",String(p));j=await api("songs?"+params);all.push(...j.songs)}const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),total:all.length,songs:all},null,2)],{type:"application/json"});const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="teleflac-library.json";a.click();URL.revokeObjectURL(url);$("#songStatus").textContent="Exported "+num(all.length)+" songs as JSON."}catch(e){$("#songStatus").textContent="JSON export failed: "+e.message}};$("#exportSongs").onclick=async()=>{try{const params=new URLSearchParams({q:$("#songSearch").value,format:$("#songFormat").value,source:$("#songSource").value,sort:$("#songSort").value,page:"1",limit:"100"});const all=[];let j=await api("songs?"+params);all.push(...j.songs);for(let p=2;p<=Math.min(j.pages,1000);p++){params.set("page",String(p));j=await api("songs?"+params);all.push(...j.songs)}const cols=["title","artist","album","format","size","duration","source","peerId","msgId","id","fileName"];const csv=[cols.join(","),...all.map(x=>cols.map(k=>'"'+String(x[k]??"").replace(/"/g,'""')+'"').join(","))].join("\\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"})),a=document.createElement("a");a.href=url;a.download="teleflac-library.csv";a.click();URL.revokeObjectURL(url)}catch(e){$("#songStatus").textContent=e.message}};
+$("#exportSongsJson").onclick=async()=>{try{const params=new URLSearchParams({q:$("#songSearch").value,format:$("#songFormat").value,source:$("#songSource").value,sort:$("#songSort").value,minSize:String((Number($("#minSize").value)||0)*1024*1024),maxSize:String((Number($("#maxSize").value)||0)*1024*1024),minDuration:$("#minDuration").value,maxDuration:$("#maxDuration").value,page:"1",limit:"100"});let j=await api("songs?"+params);const all=[...j.songs];for(let p=2;p<=j.pages;p++){params.set("page",String(p));j=await api("songs?"+params);all.push(...j.songs)}const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),total:all.length,songs:all},null,2)],{type:"application/json"});const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="teleflac-library.json";a.click();URL.revokeObjectURL(url);$("#songStatus").textContent="Exported "+num(all.length)+" songs as JSON."}catch(e){$("#songStatus").textContent="JSON export failed: "+e.message}};$("#exportSongs").onclick=async()=>{try{const params=new URLSearchParams({q:$("#songSearch").value,format:$("#songFormat").value,source:$("#songSource").value,sort:$("#songSort").value,page:"1",limit:"100"});const all=[];let j=await api("songs?"+params);all.push(...j.songs);for(let p=2;p<=j.pages;p++){params.set("page",String(p));j=await api("songs?"+params);all.push(...j.songs)}const cols=["title","artist","album","format","size","duration","source","peerId","msgId","id","fileName"];const csv=[cols.join(","),...all.map(x=>cols.map(k=>'"'+String(x[k]??"").replace(/"/g,'""')+'"').join(","))].join("\\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"})),a=document.createElement("a");a.href=url;a.download="teleflac-library.csv";a.click();URL.revokeObjectURL(url)}catch(e){$("#songStatus").textContent=e.message}};
 function budgetUpdate(){if(!stats)return;const gb=Number($("#budget").value),used=Number(stats.bytesServed)||0,rem=gb>0?Math.max(0,gb*1024**3-used):null;$("#remaining").textContent=rem===null?"Not configured":fmt(rem)+" estimated";$("#budgetNote").textContent=rem===null?"Set your monthly allowance to calculate an estimate.":"Based on "+gb+" GB minus "+fmt(used)+" measured since process start. Counter resets on restart.";$("#budgetBar").style.width=gb>0?Math.min(100,used/(gb*1024**3)*100)+"%":"0%";$("#budgetBar").style.background=gb>0&&used/(gb*1024**3)>.85?"#f6c66b":""}
 function renderStats(j){stats=j;$("#songs").textContent=num(j.indexedSongs);$("#librarySize").textContent=fmt(j.indexedBytes);$("#played").textContent=num(j.uniqueSongsStreamed);$("#sourceCount").textContent=num(j.channels?.length);$("#sent").textContent=fmt(j.bytesServed);$("#streams").textContent=num(j.completedStreams)+" / "+num(j.streamRequests);$("#searches").textContent=num(j.searchRequests);$("#uptime").textContent=dur(j.uptimeMs);$("#completed").textContent=num(j.completedStreams);$("#interrupted").textContent=num(j.interruptedStreams);$("#indexState").textContent=j.scan?.active?"Scanning":"Idle";const sc=j.scan||{},p=Math.max(0,Math.min(100,Number(sc.percent)||0));$("#scanPercent").textContent=sc.active||p===100?p+"%":"—";$("#scanBar").style.width=p+"%";$("#scanMessage").textContent=sc.message||"No scan active";$("#scanDetail").textContent=(sc.channel?sc.channel+" · ":"")+(sc.checked?num(sc.checked)+" posts checked":"")+(sc.pass?" · pass "+sc.pass:"");const ok=!!j.ready&&j.telegramConnected!==false;$("#healthdot").className="dot "+(ok?"ok":"bad");$("#health").textContent=ok?"Telegram connected":"Telegram starting / reconnecting";$("#telegram").textContent=ok?"Connected":"Disconnected";$("#backup").textContent=j.snapshotSaved?"Snapshot saved":"Snapshot pending";$("#snapshot").textContent=j.snapshotSaved?"Available":"Not confirmed";$("#storageAudio").textContent=fmt(j.indexedBytes);$("#storageRecords").textContent=num(j.indexedSongs);$("#diagTelegram").textContent=ok?"Connected":"Disconnected";$("#diagReady").textContent=j.ready?"Yes":"No";$("#diagSnapshot").textContent=j.snapshotSaved?"Saved":"Not confirmed";$("#diagUptime").textContent=dur(j.uptimeMs);events(j.recent,$("#recent"));events(j.recent,$("#allActivity"));budgetUpdate()}
 let loading=false;async function refresh(){if(loading)return;loading=true;$("#health").textContent="Refreshing…";try{const results=await Promise.allSettled([api("stats"),api("channels")]);const statsResult=results[0],channelsResult=results[1];if(statsResult.status==="fulfilled"){renderStats(statsResult.value)}else{$("#healthdot").className="dot bad";$("#health").textContent="Stats API error";$("#scanMessage").textContent=statsResult.reason.message}if(channelsResult.status==="fulfilled"){channels=channelsResult.value.channels||[];renderChannels()}else if(statsResult.status==="fulfilled"){$("#health").textContent="Sources API error";$("#addStatus").textContent=channelsResult.reason.message}if($("#library").classList.contains("active"))loadSongs()}catch(e){$("#healthdot").className="dot bad";$("#health").textContent="Manager API error";$("#scanMessage").textContent=e.message}finally{loading=false}}

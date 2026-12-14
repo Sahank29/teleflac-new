@@ -445,6 +445,32 @@ export class TelegramSource {
     logEvent("channel_config_exported", { channels: this.cfg.channels.length, replaced: old.length });
   }
 
+  async removeChannel(ref) {
+    const target = String(ref || "").trim().toLowerCase();
+    const entry = this.listChannels().find(c =>
+      String(c.ref).toLowerCase() === target ||
+      String(c.peerId || "").toLowerCase() === target ||
+      String(c.title || "").toLowerCase() === target);
+    if (!entry) throw new Error("Channel is not configured.");
+    const peerId = entry.peerId || [...this.peers.keys()].find(id => id === String(ref));
+    if (!peerId) throw new Error("Could not resolve the configured channel.");
+    const oldRefs = [...this.cfg.channels];
+    this.cfg.channels = this.cfg.channels.filter(value => String(value).toLowerCase() !== String(entry.ref).toLowerCase());
+    try { await this.saveChannels(); }
+    catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
+    this.peers.delete(String(peerId));
+    this.maxId.delete(String(peerId));
+    for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
+    for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
+    this.liveCache.clear();
+    this.saveCache();
+    this.indexDirty = true;
+    try { await this.uploadSnapshot(); this.indexDirty = false; }
+    catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
+    logEvent("channel_removed", { channel: entry.ref, peerId, songs: this.records.size });
+    return { removed: true, ref: entry.ref, peerId, title: entry.title };
+  }
+
   async addChannel(ref) {
     const channel = String(ref || "").trim();
     if (!channel || channel.length > 200) throw new Error("Invalid channel ID or username.");
@@ -708,58 +734,64 @@ export class TelegramSource {
     this.indexing = true;
     this.indexAgain = false;
     const startedAt = Date.now();
-    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: this.indexedOnce ? "incremental refresh" : "initial library scan" });
+    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "full popularity scan" });
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
-      const limit = this.cfg.indexLimit > 0 ? this.cfg.indexLimit : undefined;
       let added = 0;
+      let removed = 0;
       for (const [peerId, entity] of this.peers) {
-        const minId = this.maxId.get(peerId) || 0;
-        logEvent("channel_index_started", { title: entity.title || entity.username || String(peerId), mode: minId ? "new messages only" : "full scan" });
-        let newest = minId;
-        let n = 0;
+        const title = entity.title || entity.username || String(peerId);
+        logEvent("channel_index_started", { title, mode: "full popularity scan" });
+        // First pass computes the channel-specific mean using audio posts only.
+        let viewTotal = 0;
+        let postCount = 0;
+        let newest = 0;
         for (const filter of filters) {
-          const filterName = filter instanceof Api.InputMessagesFilterMusic ? "music" : "documents";
-          console.log(`[Scan Phase] ${entity.title || entity.username || String(peerId)} · ${filterName}`);
-          const iterator = this.client.iterMessages(entity, { filter, limit, minId, waitTime: 0.4 });
-          let checkedMessages = 0;
-          let lastPercent = 0;
+          const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
           for await (const msg of iterator) {
-            checkedMessages++;
-            const totalMessages = Number(iterator.total || 0);
-            if (totalMessages > 0) {
-              const percent = Math.min(100, Math.floor((checkedMessages / totalMessages) * 100));
-              if ((percent >= lastPercent + 5 || percent === 100)) {
-                lastPercent = percent;
-                console.log(`[Scan Progress] ${String(percent).padStart(3, " ")}% · ${checkedMessages.toLocaleString()} / ${totalMessages.toLocaleString()} messages · ${this.records.size.toLocaleString()} songs indexed · ${filterName}`);
-              }
-            } else if (checkedMessages % 1000 === 0) {
-              console.log(`[Scan Progress] ${checkedMessages.toLocaleString()} messages checked · ${this.records.size.toLocaleString()} songs indexed · ${filterName}`);
-            }
             if (msg.id > newest) newest = msg.id;
+            if (!this.toRecord(msg, peerId)) continue;
+            viewTotal += Math.max(0, Number(msg.views) || 0);
+            postCount++;
+          }
+        }
+        const averageViews = postCount ? viewTotal / postCount : 0;
+        // Second pass applies the rule consistently to old and new posts.
+        const keep = new Set();
+        let checked = 0;
+        for (const filter of filters) {
+          const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
+          for await (const msg of iterator) {
+            checked++;
             const rec = this.toRecord(msg, peerId);
-            if (rec && !this.records.has(rec.id) && this.addRecord(rec)) {
-              n++;
-              if (n % 1000 === 0) console.log(`[Index Progress] ${n.toLocaleString()} new songs found in this channel · ${this.records.size.toLocaleString()} total`);
+            if (!rec) continue;
+            const views = Math.max(0, Number(msg.views) || 0);
+            const likes = (msg.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
+            if (likes > 5 || views > averageViews) {
+              rec.views = views;
+              rec.likes = likes;
+              keep.add(rec.id);
+              if (!this.records.has(rec.id) && this.addRecord(rec)) added++;
+              else if (this.records.has(rec.id)) this.addRecord(rec);
             }
           }
         }
+        for (const [id, rec] of this.records) {
+          if (String(rec.peerId) === String(peerId) && !keep.has(id)) {
+            this.removeRecord(id);
+            removed++;
+          }
+        }
         this.maxId.set(peerId, newest);
-        added += n;
-        logEvent("channel_index_completed", { title: entity.title || entity.username || String(peerId), added: n, songs: this.records.size });
+        logEvent("channel_index_completed", { title, added, removed, checked, averageViews: Math.round(averageViews), songs: this.records.size });
       }
       this.indexedOnce = true;
       this.saveCache();
-      // Persist new records found by indexing, search, or get. Avoid uploading on unchanged refreshes.
-      if (this.indexDirty || added > 0 || !this.snapshotSaved) {
-        try {
-          await this.uploadSnapshot();
-          this.indexDirty = false;
-        } catch (e) {
-          logEvent("snapshot_upload_failed", { error: e.message }, true);
-        }
+      if (this.indexDirty || added > 0 || removed > 0 || !this.snapshotSaved) {
+        try { await this.uploadSnapshot(); this.indexDirty = false; }
+        catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
       }
-      logEvent("index_completed", { added, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
+      logEvent("index_completed", { added, removed, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
     } catch (e) {
       logEvent("index_failed", { songs: this.records.size, error: e.message }, true);
       throw e;

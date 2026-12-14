@@ -259,7 +259,6 @@ export class TelegramSource {
     dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
     this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
     this.maxId = new Map(); // peerId -> newest message id seen
-    this.channelAverageViews = new Map(); // peerId -> mean views across audio posts
     this.indexing = false;
     this.scanProgress = { active: false, channel: "", pass: 0, percent: 0, checked: 0, total: 0, message: "Waiting for first scan" };
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
@@ -461,7 +460,6 @@ export class TelegramSource {
     catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
     this.peers.delete(String(peerId));
     this.maxId.delete(String(peerId));
-    this.channelAverageViews.delete(String(peerId));
     for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
     for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();
@@ -728,125 +726,59 @@ export class TelegramSource {
   }
 
   /**
-   * Each refresh rescans channel audio posts so Telegram views and reactions can remove stale tracks.
-   * Two passes are used to calculate the channel mean before applying the popularity threshold.
+   * Index every audio post. First run backfills the channel; later runs fetch only
+   * messages newer than the last message ID saved for that channel.
+   * Popularity, views, reactions, averages and age filters are never applied.
    */
   async indexAll() {
     if (this.indexing) { this.indexAgain = true; logEvent("index_queued", { reason: "another scan is still running" }); return; }
     this.indexing = true;
     this.indexAgain = false;
-    this.scanProgress = { active: true, channel: "", pass: 1, percent: 0, checked: 0, total: 0, message: "Starting scan" };
     const startedAt = Date.now();
-    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "full popularity scan" });
+    let added = 0;
+    let checkedTotal = 0;
+    this.scanProgress = { active: true, channel: "", pass: 1, percent: 0, checked: 0, total: 0, message: "Starting incremental audio scan" };
+    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "incremental all-audio scan" });
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
-      let added = 0;
-      let removed = 0;
       for (const [peerId, entity] of this.peers) {
         const title = entity.title || entity.username || String(peerId);
-        this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0, message: "Calculating channel average views" };
-        logEvent("channel_index_started", { title, mode: "full popularity scan" });
-        // First pass computes the channel-specific mean using audio posts only.
-        // It used to be silent for the entire first pass, which can take a long time on large
-        // channels. Estimate progress against the newest Telegram message ID and report both
-        // passes so a full popularity scan never appears frozen.
-        let viewTotal = 0;
-        let postCount = 0;
-        let newest = 0;
-        let latestMessageId = 0;
-        try {
-          const latest = await this.client.getMessages(entity, { limit: 1 });
-          latestMessageId = Number(latest?.[0]?.id || 0);
-        } catch (e) {
-          logEvent("channel_scan_progress_estimate_unavailable", { title, error: e.message }, true);
-        }
-        let lastCountPercent = -1;
-        let lastCountedId = -1;
-        const reportCountProgress = (msgId, force = false) => {
-          const percent = latestMessageId > 0
-            ? Math.max(0, Math.min(100, Math.floor(((latestMessageId - msgId) / latestMessageId) * 100)))
-            : null;
-          if (force || (percent !== null && percent >= lastCountPercent + 5) ||
-              (percent === null && postCount > 0 && postCount % 1000 === 0 && postCount !== lastCountedId)) {
-            if (percent !== null) lastCountPercent = percent;
-            lastCountedId = postCount;
-            this.scanProgress = { active: true, channel: title, pass: 1, percent: percent ?? 0, checked: postCount, total: 0, message: "Calculating channel average views" };
-            console.log(`[Scan Progress] ${title} · pass 1/2 · ${percent === null ? "counting" : percent + "%"} scanned · ${postCount.toLocaleString()} audio posts counted (calculating channel average)`);
-          }
-        };
-        reportCountProgress(latestMessageId, true);
-        const countedMessages = new Set();
-        for (const filter of filters) {
-          const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
-          for await (const msg of iterator) {
-            if (msg.id > newest) newest = msg.id;
-            reportCountProgress(msg.id);
-            if (countedMessages.has(msg.id) || !this.toRecord(msg, peerId)) continue;
-            countedMessages.add(msg.id);
-            viewTotal += Math.max(0, Number(msg.views) || 0);
-            postCount++;
-          }
-        }
-        reportCountProgress(0, true);
-        const averageViews = postCount ? viewTotal / postCount : 0;
-        console.log(`[Channel Scan Pass 1 Complete] ${title} · ${postCount.toLocaleString()} audio posts · average ${Math.round(averageViews).toLocaleString()} views`);
-        this.channelAverageViews.set(String(peerId), averageViews);
-        // Second pass applies the rule consistently to old and new posts.
-        // postCount is the exact, de-duplicated number of audio posts discovered in pass one.
-        const keep = new Set();
+        const previousMaxId = Number(this.maxId.get(String(peerId)) || 0);
+        let newest = previousMaxId;
         let checked = 0;
-        this.scanProgress = { active: true, channel: title, pass: 2, percent: 0, checked: 0, total: postCount, message: "Applying popularity filter" };
-        let lastScanPercent = -1;
-        const reportScanProgress = (force = false) => {
-          const percent = postCount ? Math.min(100, Math.floor((checked / postCount) * 100)) : 100;
-          if (force || percent >= lastScanPercent + 5) {
-            lastScanPercent = percent;
-            this.scanProgress = { active: true, channel: title, pass: 2, percent, checked, total: postCount, message: "Applying popularity filter" };
-            console.log(`[Scan Progress] ${title} · ${percent}% scanned (${checked.toLocaleString()} / ${postCount.toLocaleString()} audio posts)`);
-          }
-        };
-        reportScanProgress(true);
-        const scannedMessages = new Set();
+        const seen = new Set();
+        this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0, message: previousMaxId ? "Checking new audio posts" : "Building initial channel index" };
+        logEvent("channel_index_started", { title, mode: previousMaxId ? "new posts only" : "initial full audio import", afterMessageId: previousMaxId });
         for (const filter of filters) {
-          const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
-          for await (const msg of iterator) {
-            if (scannedMessages.has(msg.id)) continue;
+          const options = { filter, waitTime: 0.4 };
+          if (previousMaxId > 0) options.minId = previousMaxId;
+          for await (const msg of this.client.iterMessages(entity, options)) {
+            if (!msg?.id || seen.has(msg.id)) continue;
+            seen.add(msg.id);
+            newest = Math.max(newest, Number(msg.id) || 0);
             const rec = this.toRecord(msg, peerId);
             if (!rec) continue;
-            scannedMessages.add(msg.id);
             checked++;
-            reportScanProgress();
-            const views = Math.max(0, Number(msg.views) || 0);
-            const likes = (msg.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
-            if (likes > 5 || views > averageViews) {
-              rec.views = views;
-              rec.likes = likes;
-              if (!this.records.has(rec.id) && this.addRecord(rec)) added++;
-              else if (this.records.has(rec.id)) this.addRecord(rec);
-              const kept = this.keptCopy(rec);
-              if (kept) keep.add(kept.id);
+            checkedTotal++;
+            if (this.addRecord(rec)) added++;
+            if (checked % 100 === 0) {
+              this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked, total: 0, message: "Adding all audio posts without popularity filtering" };
+              console.log(`[Scan Progress] ${title} · ${checked.toLocaleString()} audio posts checked · ${this.records.size.toLocaleString()} songs indexed`);
             }
           }
         }
-        reportScanProgress(true);
-        for (const [id, rec] of this.records) {
-          if (String(rec.peerId) === String(peerId) && !keep.has(id)) {
-            this.removeRecord(id);
-            removed++;
-          }
-        }
-        this.maxId.set(peerId, newest);
-        logEvent("channel_index_completed", { title, added, removed, checked, averageViews: Math.round(averageViews), songs: this.records.size });
-        this.scanProgress = { active: true, channel: title, pass: 2, percent: 100, checked, total: postCount, message: "Channel scan complete" };
+        this.maxId.set(String(peerId), newest);
+        this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: checked, message: "Channel scan complete" };
+        logEvent("channel_index_completed", { title, checked, added, songs: this.records.size, mode: previousMaxId ? "new posts only" : "initial full audio import" });
       }
       this.indexedOnce = true;
       this.saveCache();
-      if (this.indexDirty || added > 0 || removed > 0 || !this.snapshotSaved) {
+      if (this.indexDirty || added > 0 || !this.snapshotSaved) {
         try { await this.uploadSnapshot(); this.indexDirty = false; }
         catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
       }
-      logEvent("index_completed", { added, removed, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
-      this.scanProgress = { ...this.scanProgress, active: false, percent: 100, message: "Index scan complete" };
+      logEvent("index_completed", { added, removed: 0, checked: checkedTotal, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
+      this.scanProgress = { ...this.scanProgress, active: false, percent: 100, message: "Incremental audio index complete" };
     } catch (e) {
       logEvent("index_failed", { songs: this.records.size, error: e.message }, true);
       this.scanProgress = { ...this.scanProgress, active: false, message: `Scan failed: ${e.message}` };
@@ -893,7 +825,7 @@ export class TelegramSource {
       for (const [peerId, entity] of this.peers) {
         for await (const msg of this.client.iterMessages(entity, { search: q, filter: new Api.InputMessagesFilterMusic(), limit: 10 })) {
           const rec = this.toRecord(msg, peerId);
-          if (!rec || !this.isPopularMessage(msg, peerId)) continue;
+          if (!rec) continue;
           this.addRecord(rec, false);
           const id = this.keptCopy(rec)?.id;
           if (id && !found.includes(id)) found.push(id);
@@ -908,13 +840,6 @@ export class TelegramSource {
     return found.map((i) => this.records.get(i)).filter(Boolean);
   }
 
-  isPopularMessage(msg, peerId) {
-    const likes = (msg?.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
-    const views = Math.max(0, Number(msg?.views) || 0);
-    const average = this.channelAverageViews.get(String(peerId));
-    return likes > 5 || (average !== undefined && views > average);
-  }
-
   /** Known record, or rebuilt from the id after a restart (ids are `<peerId>_<msgId>`). */
   async get(id) {
     const known = this.records.get(id);
@@ -924,8 +849,7 @@ export class TelegramSource {
     if (!entity) return null;
     const [msg] = await this.client.getMessages(entity, { ids: [Number(m[2])] });
     const rec = this.toRecord(msg, m[1]);
-    if (rec && this.isPopularMessage(msg, m[1])) this.addRecord(rec);
-    else if (rec) return null;
+    if (rec) this.addRecord(rec);
     logEvent(rec ? "track_record_resolved" : "track_record_not_found", { trackId: id });
     // An old link to a removed duplicate is answered with the copy that was kept.
     return rec && this.keptCopy(rec);

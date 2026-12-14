@@ -258,7 +258,7 @@ export class TelegramSource {
     // defaults to a temp folder, and the index is also saved to / restored from Telegram Saved Messages.
     dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
     this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
-    this.maxId = new Map(); // peerId -> newest message id already indexed (for incremental refresh)
+    this.maxId = new Map(); // peerId -> newest message id seen\n    this.channelAverageViews = new Map(); // peerId -> mean views across audio posts
     this.indexing = false;
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
@@ -459,7 +459,7 @@ export class TelegramSource {
     try { await this.saveChannels(); }
     catch (e) { this.cfg.channels = oldRefs; throw new Error(`Channel configuration could not be saved: ${e.message}`); }
     this.peers.delete(String(peerId));
-    this.maxId.delete(String(peerId));
+    this.maxId.delete(String(peerId));\n    this.channelAverageViews.delete(String(peerId));
     for (const [id, rec] of this.records) if (String(rec.peerId) === String(peerId)) this.removeRecord(id);
     for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();
@@ -755,7 +755,7 @@ export class TelegramSource {
             postCount++;
           }
         }
-        const averageViews = postCount ? viewTotal / postCount : 0;
+        const averageViews = postCount ? viewTotal / postCount : 0;\n        this.channelAverageViews.set(String(peerId), averageViews);
         // Second pass applies the rule consistently to old and new posts.
         const keep = new Set();
         let checked = 0;
@@ -850,6 +850,13 @@ export class TelegramSource {
     this.liveCache.set(key, { ids: found, at: Date.now() });
     logEvent(found.length ? "telegram_search_found" : "telegram_search_not_found", { query: q, count: found.length });
     return found.map((i) => this.records.get(i)).filter(Boolean);
+  }
+
+  isPopularMessage(msg, peerId) {
+    const likes = (msg?.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
+    const views = Math.max(0, Number(msg?.views) || 0);
+    const average = this.channelAverageViews.get(String(peerId));
+    return likes > 5 || (average !== undefined && views > average);
   }
 
   /** Known record, or rebuilt from the id after a restart (ids are `<peerId>_<msgId>`). */

@@ -295,7 +295,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
           targets = [...(source.records?.values?.() || [])].filter(r => String(formatInfo(r.fileName,r.mime).ext).toLowerCase() === format).map(r=>r.id);
         }
         if (!targets.length) return res.status(400).json({error:"Select songs or choose a format to delete."});
-        if (targets.length > 5000) return res.status(400).json({error:"Delete at most 5,000 entries per operation."});
+        if (!format && targets.length > 5000) return res.status(400).json({error:"Select at most 5,000 individual entries per operation, or use a format filter for a format-wide deletion."});
         res.set("Cache-Control","no-store").json(await source.deleteIndexed(targets));
       } catch(e) { res.status(409).json({error:e.message}); }
     });

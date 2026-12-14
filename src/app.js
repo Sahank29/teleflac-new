@@ -21,7 +21,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     traffic.recent.unshift({ type, at: new Date().toISOString(), ...details });
     if (traffic.recent.length > 20) traffic.recent.length = 20;
   };
-  app.use(express.json({ limit: "2kb" }));
+  app.use(express.json({ limit: "1mb" }));
   const EVENT_LABELS = {
     search_started: "Search Started",
     search_found: "Search Found",

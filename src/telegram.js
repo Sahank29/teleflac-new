@@ -261,6 +261,7 @@ export class TelegramSource {
     this.maxId = new Map(); // peerId -> newest message id seen
     this.channelAverageViews = new Map(); // peerId -> mean views across audio posts
     this.indexing = false;
+    this.scanProgress = { active: false, channel: "", pass: 0, percent: 0, checked: 0, total: 0, message: "Waiting for first scan" };
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
     this.records = new Map(); // id -> record
     this.songs = new Map(); // songKey -> ids kept under it (each a clearly different length)
@@ -734,6 +735,7 @@ export class TelegramSource {
     if (this.indexing) { this.indexAgain = true; logEvent("index_queued", { reason: "another scan is still running" }); return; }
     this.indexing = true;
     this.indexAgain = false;
+    this.scanProgress = { active: true, channel: "", pass: 1, percent: 0, checked: 0, total: 0, message: "Starting scan" };
     const startedAt = Date.now();
     logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "full popularity scan" });
     try {
@@ -742,6 +744,7 @@ export class TelegramSource {
       let removed = 0;
       for (const [peerId, entity] of this.peers) {
         const title = entity.title || entity.username || String(peerId);
+        this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0, message: "Calculating channel average views" };
         logEvent("channel_index_started", { title, mode: "full popularity scan" });
         // First pass computes the channel-specific mean using audio posts only.
         // It used to be silent for the entire first pass, which can take a long time on large
@@ -767,6 +770,7 @@ export class TelegramSource {
               (percent === null && postCount > 0 && postCount % 1000 === 0 && postCount !== lastCountedId)) {
             if (percent !== null) lastCountPercent = percent;
             lastCountedId = postCount;
+            this.scanProgress = { active: true, channel: title, pass: 1, percent: percent ?? 0, checked: postCount, total: 0, message: "Calculating channel average views" };
             console.log(`[Scan Progress] ${title} · pass 1/2 · ${percent === null ? "counting" : percent + "%"} scanned · ${postCount.toLocaleString()} audio posts counted (calculating channel average)`);
           }
         };
@@ -791,11 +795,13 @@ export class TelegramSource {
         // postCount is the exact, de-duplicated number of audio posts discovered in pass one.
         const keep = new Set();
         let checked = 0;
+        this.scanProgress = { active: true, channel: title, pass: 2, percent: 0, checked: 0, total: postCount, message: "Applying popularity filter" };
         let lastScanPercent = -1;
         const reportScanProgress = (force = false) => {
           const percent = postCount ? Math.min(100, Math.floor((checked / postCount) * 100)) : 100;
           if (force || percent >= lastScanPercent + 5) {
             lastScanPercent = percent;
+            this.scanProgress = { active: true, channel: title, pass: 2, percent, checked, total: postCount, message: "Applying popularity filter" };
             console.log(`[Scan Progress] ${title} · ${percent}% scanned (${checked.toLocaleString()} / ${postCount.toLocaleString()} audio posts)`);
           }
         };
@@ -831,6 +837,7 @@ export class TelegramSource {
         }
         this.maxId.set(peerId, newest);
         logEvent("channel_index_completed", { title, added, removed, checked, averageViews: Math.round(averageViews), songs: this.records.size });
+        this.scanProgress = { active: true, channel: title, pass: 2, percent: 100, checked, total: postCount, message: "Channel scan complete" };
       }
       this.indexedOnce = true;
       this.saveCache();
@@ -839,8 +846,10 @@ export class TelegramSource {
         catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
       }
       logEvent("index_completed", { added, removed, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
+      this.scanProgress = { ...this.scanProgress, active: false, percent: 100, message: "Index scan complete" };
     } catch (e) {
       logEvent("index_failed", { songs: this.records.size, error: e.message }, true);
+      this.scanProgress = { ...this.scanProgress, active: false, message: `Scan failed: ${e.message}` };
       throw e;
     } finally {
       this.indexing = false;

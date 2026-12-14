@@ -727,8 +727,8 @@ export class TelegramSource {
   }
 
   /**
-   * First pass reads the whole channel (newest first). Later passes only fetch messages newer than the
-   * newest one already indexed (minId), so refreshing a 200,000-song channel stays cheap.
+   * Each refresh rescans channel audio posts so Telegram views and reactions can remove stale tracks.
+   * Two passes are used to calculate the channel mean before applying the popularity threshold.
    */
   async indexAll() {
     if (this.indexing) { this.indexAgain = true; logEvent("index_queued", { reason: "another scan is still running" }); return; }
@@ -747,11 +747,13 @@ export class TelegramSource {
         let viewTotal = 0;
         let postCount = 0;
         let newest = 0;
+        const countedMessages = new Set();
         for (const filter of filters) {
           const iterator = this.client.iterMessages(entity, { filter, waitTime: 0.4 });
           for await (const msg of iterator) {
             if (msg.id > newest) newest = msg.id;
-            if (!this.toRecord(msg, peerId)) continue;
+            if (countedMessages.has(msg.id) || !this.toRecord(msg, peerId)) continue;
+            countedMessages.add(msg.id);
             viewTotal += Math.max(0, Number(msg.views) || 0);
             postCount++;
           }

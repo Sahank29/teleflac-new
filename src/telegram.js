@@ -429,10 +429,9 @@ export class TelegramSource {
       if (!saved) { logEvent("channel_config_import_skipped", { reason: "no_saved_config" }); return; }
       const refs = JSON.parse((saved.message || "").slice(CHANNELS_TAG.length).trim());
       if (!Array.isArray(refs)) throw new Error("saved channel config is not an array");
-      const merged = [...this.cfg.channels];
-      for (const ref of refs) if (typeof ref === "string" && !merged.some(x => x.toLowerCase() === ref.toLowerCase())) merged.push(ref);
-      this.cfg.channels = merged;
-      logEvent("channel_config_imported", { saved: refs.length, configured: merged.length });
+      // Saved Messages is the authoritative manager state, including intentional removals.
+      this.cfg.channels = refs.filter(ref => typeof ref === "string");
+      logEvent("channel_config_imported", { saved: refs.length, configured: this.cfg.channels.length });
     } catch (e) { logEvent("channel_config_import_failed", { error: e.message }, true); }
   }
 
@@ -771,9 +770,10 @@ export class TelegramSource {
             if (likes > 5 || views > averageViews) {
               rec.views = views;
               rec.likes = likes;
-              keep.add(rec.id);
               if (!this.records.has(rec.id) && this.addRecord(rec)) added++;
               else if (this.records.has(rec.id)) this.addRecord(rec);
+              const kept = this.keptCopy(rec);
+              if (kept) keep.add(kept.id);
             }
           }
         }

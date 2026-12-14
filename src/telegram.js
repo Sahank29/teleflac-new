@@ -101,6 +101,7 @@ const EVENT_LABELS = {
   channel_index_started: "Channel Scan Started",
   channel_index_completed: "Channel Scan Complete",
   index_completed: "Index Complete",
+  channel_checkpoint_saved: "Channel Checkpoint Saved",
   index_failed: "Index Failed",
   search_local_started: "Local Search",
   search_local_found: "Local Search Found",
@@ -787,8 +788,20 @@ export class TelegramSource {
             }
           }
         }
+        // Advance the high-water mark to the latest Telegram message, not merely
+        // the newest audio message. This prevents empty/non-audio-only channels
+        // from being full-scanned on every refresh.
+        newest = Math.max(newest, latestMessageId);
         reportProgress(0, true);
         this.maxId.set(String(peerId), newest);
+        this.indexedOnce = true;
+
+        // Persist the completed channel's records and high-water mark together.
+        // If the process stops during a later channel, completed channels resume
+        // incrementally instead of being imported from their beginning.
+        this.saveCache();
+        logEvent("channel_checkpoint_saved", { title, checked, songs: this.records.size, afterMessageId: newest });
+
         this.scanProgress = { active: true, channel: title, pass: 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
         logEvent("channel_index_completed", { title, checked, added, songs: this.records.size, mode: previousMaxId ? "new posts only" : "initial full audio import" });
       }

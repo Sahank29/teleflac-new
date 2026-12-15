@@ -152,8 +152,10 @@ test("library advertises every supported audio format",async()=>{
 
 test("manager browser script parses and CSV uses real row separators",async()=>{
   const html=await fetch(base+"/"+SECRET+"/manage").then(r=>r.text());
-  const match=html.match(/<script>([\\s\\S]*?)<\\/script>/);
-  assert.ok(match,"manager script exists");
-  assert.doesNotThrow(()=>new Function(match[1]));
-  assert.ok(match[1].includes('.join("\\n")'),"CSV rows are separated by newline characters");
+  const start=html.indexOf("<script>")+8;
+  const end=html.indexOf("</script>",start);
+  const script=html.slice(start,end);
+  assert.ok(start>=8 && end>start,"manager script exists");
+  assert.doesNotThrow(()=>new Function(script));
+  assert.ok(script.includes('.join("\\n")'),"CSV rows are separated by newline characters");
 });

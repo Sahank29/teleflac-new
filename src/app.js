@@ -571,6 +571,68 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
 const MANAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f5f7"><title>TeleFLAC — Music, beautifully organized</title><style>
 :root{color-scheme:dark;font:14px/1.5 system-ui;background:#0a101b;color:#eaf0fa;--line:#29384e;--muted:#8ea0b9;--blue:#91baff;--green:#53d6a1}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -15%,#203958 0,transparent 45%),#0a101b}.wrap{max-width:1160px;margin:auto;padding:26px 20px 55px}button,input,select{font:inherit}button{cursor:pointer;border:1px solid #354862;background:#18263a;color:#eaf1ff;border-radius:10px;padding:9px 13px;font-weight:650}button:hover{border-color:#8ab4ff;background:#20334d}button:disabled{opacity:.5;cursor:wait}.primary{background:#dce9ff;color:#111c2c;border-color:#dce9ff}.danger{background:#271821;border-color:#67404e;color:#ffb4b4}.quiet{background:transparent}.top,.hero,.sectionhead,.split{display:flex;justify-content:space-between;align-items:center;gap:14px}.top{margin-bottom:22px}.brand{display:flex;align-items:center;gap:12px}.logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#c1d9ff,#668fc5);display:grid;place-items:center;color:#101b2b;font-size:23px;font-weight:900}.eyebrow{font-size:10px;letter-spacing:.16em;color:#8daedb;font-weight:800}.brand h1{font-size:21px;margin:1px 0}.sub{color:var(--muted);font-size:12px;margin:2px 0}.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:99px;padding:6px 10px;color:#b9c9df;font-size:11px}.dot{width:7px;height:7px;border-radius:50%;background:#71829b}.dot.ok{background:var(--green)}.dot.bad{background:#ff8989}.hero{padding:19px 21px;border:1px solid #304561;border-radius:16px;background:linear-gradient(110deg,#1a2c44,#111b2a);margin-bottom:18px}.hero h2{margin:0;font-size:16px}.hero p{margin:4px 0 0;color:#9eafc5;font-size:12px}.actions{display:flex;gap:8px;flex-wrap:wrap}.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);overflow:auto;margin:17px 0}.tab{border:0;border-radius:8px 8px 0 0;background:transparent;color:#91a2ba;border-bottom:2px solid transparent;white-space:nowrap}.tab.active{color:#edf4ff;border-bottom-color:#91baff;background:#17263b}.view{display:none}.view.active{display:block}.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px}.card{min-width:0;background:linear-gradient(155deg,#141f30,#101825);border:1px solid var(--line);border-radius:13px;padding:15px}.kicker{font-size:11px;color:#9bacc2;display:flex;justify-content:space-between;gap:8px}.metric{font-size:25px;font-weight:780;letter-spacing:-.03em;margin:7px 0 0;overflow-wrap:anywhere}.hint{font-size:11px;color:#7f91a9;margin-top:3px}.icon{width:28px;height:28px;border-radius:9px;background:#1d3049;color:#a9caff;display:grid;place-items:center}.section{margin-top:14px}.scan{padding:16px}.track{height:8px;background:#293950;border-radius:99px;overflow:hidden;margin:11px 0}.bar{height:100%;width:0;background:linear-gradient(90deg,#6599e6,#b1d5ff);transition:width .3s}.scanmeta{font-size:11px;color:#95a7c0;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.cols{display:grid;grid-template-columns:1.2fr .8fr;gap:11px}.event{padding:9px 0;border-bottom:1px solid #263449;font-size:12px;color:#d5dfed;overflow-wrap:anywhere}.event:last-child{border:0}.time{font-size:10px;color:#7589a4;margin-top:2px}.activity{max-height:250px;overflow:auto}.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #263449;font-size:12px}.row:last-child{border:0}.toolbar{display:flex;gap:9px;flex-wrap:wrap}.input{width:100%;padding:11px 12px;background:#0b1421;border:1px solid #354862;border-radius:10px;color:#edf3ff}.search{flex:1;min-width:190px}.formcard{max-width:720px}.label{display:block;color:#bdcbe0;font-size:12px;font-weight:700;margin:12px 0 6px}.choice{display:flex;gap:10px;padding:10px;border:1px solid #30425a;border-radius:10px;margin-top:8px}.choice input{accent-color:#91baff}.choice small{display:block;color:#91a2ba;font-size:11px}.status{min-height:22px;color:#a9caff;font-size:12px;margin:9px 0}.channels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.channel{background:#121d2c;border:1px solid #2b3c54;border-radius:12px;padding:14px;min-width:0}.channelname{font-weight:750;overflow-wrap:anywhere}.ref{font-size:10px;color:#8497b2;overflow-wrap:anywhere}.channelstats{display:flex;gap:20px;margin:12px 0}.channelstats strong{display:block;font-size:17px}.channelstats span{font-size:9px;color:#879ab3}.note{background:#101e30;border:1px solid #2a405e;border-radius:10px;padding:11px;color:#9fb3d0;font-size:11px;margin-top:13px}.empty{grid-column:1/-1;text-align:center;border:1px dashed #354862;border-radius:12px;padding:25px;color:#8193ad}.budget{max-width:170px}#songRows table tr:hover{background:#17263b}#songRows th{white-space:nowrap}#songRows td{vertical-align:top}.budget{max-width:170px}.footer{text-align:center;color:#62738b;font-size:10px;margin-top:24px}
 @media(max-width:850px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cols{grid-template-columns:1fr}}@media(max-width:600px){.wrap{padding:17px 12px 40px}.top,.hero{align-items:flex-start;flex-direction:column}.top{gap:12px}.channels{grid-template-columns:1fr}.hero .actions{width:100%}.hero button{flex:1}.metric{font-size:22px}}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Apple-inspired TeleFLAC manager refresh — applies to the actual /:secret/manage dashboard. */
+:root{color-scheme:light!important;font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",Inter,system-ui,sans-serif!important;background:#f5f5f7!important;color:#1d1d1f!important;--line:#e5e5ea;--muted:#6e6e73;--blue:#0071e3;--green:#248a50}
+html{scroll-behavior:smooth}
+body{background:#f5f5f7!important;color:#1d1d1f!important;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1320px!important;padding:28px 30px 70px!important}
+button,input,select{font:inherit}
+button{border:1px solid #d2d2d7!important;background:#fff!important;color:#1d1d1f!important;border-radius:999px!important;padding:10px 17px!important;font-weight:600;letter-spacing:-.01em;transition:background .18s,border-color .18s,transform .18s,box-shadow .18s}
+button:hover{border-color:#a1a1a6!important;background:#f5f5f7!important;box-shadow:0 2px 8px #0000000b}
+button:active{transform:scale(.985)}
+button:disabled{opacity:.45;cursor:wait;box-shadow:none}
+button.primary,.primary{background:#0071e3!important;color:#fff!important;border-color:#0071e3!important}
+button.primary:hover,.primary:hover{background:#0077ed!important;border-color:#0077ed!important}
+button.danger,.danger{background:#fff1f0!important;border-color:#ffd5d2!important;color:#c9342b!important}
+button.quiet,.quiet{background:transparent!important;border-color:transparent!important;color:#06c!important}
+.top,.hero,.sectionhead,.split{gap:16px}
+.top{margin-bottom:30px!important;padding:4px 0 18px;border-bottom:1px solid #dcdce1}
+.logo{width:44px!important;height:44px!important;border-radius:15px!important;background:#1d1d1f!important;color:#fff!important;box-shadow:0 5px 16px #00000016;font-size:24px!important}
+.eyebrow{color:#6e6e73!important;letter-spacing:.17em}
+.brand h1{font-size:23px!important;letter-spacing:-.045em;color:#1d1d1f}
+.sub,.muted{color:#6e6e73!important}
+.pill{background:#fff!important;border:1px solid #e1e1e6!important;color:#424245!important}
+.dot.ok{background:#30a46c!important}
+.hero{padding:52px!important;border:1px solid #e5e5ea!important;border-radius:28px!important;background:linear-gradient(135deg,#fff 0%,#f1f5fb 55%,#e8f0fb 100%)!important;margin-bottom:26px!important;min-height:205px;box-shadow:0 12px 40px #00000008}
+.hero h2{font-size:clamp(34px,4.5vw,54px)!important;line-height:1.04;letter-spacing:-.055em;font-weight:700;color:#1d1d1f}
+.hero p{font-size:16px!important;color:#6e6e73!important;max-width:540px}
+.tabs{display:flex;gap:7px;border:1px solid #e5e5ea!important;border-radius:999px!important;background:#fff!important;padding:5px!important;overflow:auto;margin:22px 0 26px!important;position:sticky;top:10px;z-index:5;box-shadow:0 4px 18px #00000008}
+.tab{border:0!important;border-radius:999px!important;background:transparent!important;color:#6e6e73!important;padding:9px 17px!important}
+.tab:hover{background:#f5f5f7!important;box-shadow:none}
+.tab.active{color:#fff!important;background:#1d1d1f!important;border:0!important;box-shadow:none}
+.card,.channel{background:#fff!important;border:1px solid #e5e5ea!important;border-radius:20px!important;box-shadow:0 3px 14px #00000005}
+.card{padding:21px!important}
+.kicker,.label{color:#6e6e73!important}
+.metric{color:#1d1d1f!important;font-size:clamp(28px,3vw,37px)!important;letter-spacing:-.055em}
+.hint,.ref,.time,.footer{color:#86868b!important}
+.icon{background:#f5f5f7!important;color:#424245!important;border-radius:50%!important}
+.scan{padding:24px!important}
+.track{height:7px!important;background:#e8e8ed!important}
+.bar{background:linear-gradient(90deg,#0071e3,#63a8ff)!important}
+.scanmeta{color:#6e6e73!important}
+.cols{gap:14px}
+.event,.row{border-color:#ededf0!important;color:#424245!important}
+.input{background:#fff!important;border:1px solid #d2d2d7!important;border-radius:12px!important;color:#1d1d1f!important;padding:12px 14px!important;outline:none}
+.input:focus{border-color:#0071e3!important;box-shadow:0 0 0 4px #0071e31a}
+.choice{background:#fff!important;border:1px solid #e5e5ea!important;border-radius:14px!important;padding:13px!important}
+.choice input{accent-color:#0071e3!important}
+.status{color:#06c!important}
+.channel{padding:19px!important}
+.channelstats strong{color:#1d1d1f!important}
+.channelstats span{color:#86868b!important}
+.note{background:#f0f6ff!important;border:1px solid #dceaff!important;border-radius:14px!important;color:#4b627f!important}
+.empty{background:#fff!important;border:1px dashed #d2d2d7!important;border-radius:18px!important;color:#86868b!important}
+#songRows table{border-collapse:separate;border-spacing:0;width:100%;background:#fff;border:1px solid #e5e5ea;border-radius:15px;overflow:hidden}
+#songRows th{background:#f5f5f7!important;color:#6e6e73!important;font-size:11px;font-weight:650}
+#songRows td{color:#424245!important;font-size:12px}
+#songRows table tr:hover{background:#f5f8fc!important}
+#songDetails,#duplicateResults{background:#fff!important;border:1px solid #e5e5ea!important;border-radius:18px!important}
+.footer{margin-top:34px!important}
+@media(max-width:900px){.hero{padding:36px!important}}
+@media(max-width:600px){.wrap{padding:16px 13px 44px!important}.top,.hero{align-items:flex-start;flex-direction:column}.hero{padding:29px 22px!important;border-radius:22px!important}.hero .actions{width:100%}.hero button{flex:1}.channels{grid-template-columns:1fr}.tabs{top:5px}.tab{padding:9px 13px!important}.card{padding:16px!important;border-radius:16px!important}.metric{font-size:25px!important}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+
 </style></head><body><main class="wrap">
 <header class="top"><div class="brand"><div class="logo">♫</div><div><div class="eyebrow">YOUR PERSONAL MUSIC CLOUD</div><h1>TeleFLAC</h1><p class="sub">Channel manager · Library · Sources · Streaming · Service health</p></div></div><div class="actions"><span class="pill"><i id="healthdot" class="dot"></i><span id="health">Connecting…</span></span><button id="refresh" class="quiet">↻ Refresh</button></div></header>
 <section class="hero"><div><h2>All your music.<br>One beautiful place.</h2><p>Your Telegram music library, thoughtfully organized. Discover, manage and stream with ease.</p></div><div class="actions"><button id="scanNow" class="primary">▶ Scan for new songs</button><button id="export" class="quiet">⇩ Export report</button></div></section>

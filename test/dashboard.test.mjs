@@ -149,3 +149,11 @@ test("library advertises every supported audio format",async()=>{
   const out=await fetch(url("songs")).then(r=>r.json());
   assert.deepEqual(out.formats,["all","flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff","other"]);
 });
+
+test("manager browser script parses and CSV uses real row separators",async()=>{
+  const html=await fetch(base+"/"+SECRET+"/manage").then(r=>r.text());
+  const match=html.match(/<script>([\\s\\S]*?)<\\/script>/);
+  assert.ok(match,"manager script exists");
+  assert.doesNotThrow(()=>new Function(match[1]));
+  assert.ok(match[1].includes('.join("\\n")'),"CSV rows are separated by newline characters");
+});

@@ -238,7 +238,9 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const channelIndex = () => ({
     byPeer: new Map((source.listChannels?.() || []).map(channel => [String(channel.peerId), channel]))
   });
-  const songRowsFor = (req) => {
+  // Query the already-restored index without allocating and sorting a second full-library array.
+  // A bounded max-heap retains only the best records needed for the requested page.
+  const songRowsFor = (req, page, limit) => {
     const channels = source.listChannels?.() || [];
     const byPeer = new Map(channels.map(channel => [String(channel.peerId), channel]));
     const q = String(req.query.q || "").trim().toLowerCase();
@@ -248,45 +250,72 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     const maxSize = Math.max(0, Number(req.query.maxSize) || 0);
     const minDuration = Math.max(0, Number(req.query.minDuration) || 0);
     const maxDuration = Math.max(0, Number(req.query.maxDuration) || 0);
-    const rows = [];
-    for (const rec of source.records?.values?.() || []) {
-      const ext = managerFormat(rec);
-      if (format !== "all" && ext !== format) continue;
-      if (peer && String(rec.peerId) !== peer) continue;
-      const size = Number(rec.size) || 0;
-      const duration = Number(rec.duration) || 0;
-      if (minSize && size < minSize) continue;
-      if (maxSize && size > maxSize) continue;
-      if (minDuration && duration < minDuration) continue;
-      if (maxDuration && duration > maxDuration) continue;
-      const channel = byPeer.get(String(rec.peerId));
-      const title = rec.title || "Untitled";
-      const artist = rec.artist || "";
-      const album = rec.album || "";
-      const fileName = rec.fileName || "";
-      const sourceName = channel?.title || channel?.ref || String(rec.peerId);
-      if (q && ![title,artist,album,fileName,rec.id,rec.msgId,rec.peerId,sourceName].some(value => String(value ?? "").toLowerCase().includes(q))) continue;
-      rows.push({
-        id:String(rec.id), title, artist, album, fileName, format:ext, size, duration,
-        source:sourceName, peerId:String(rec.peerId), msgId:rec.msgId || 0,
-        date:Number(rec.date) || 0
-      });
-    }
     const sort = String(req.query.sort || "title").toLowerCase();
     const compareText = (a,b) => String(a || "").localeCompare(String(b || ""), undefined, { sensitivity:"base" });
-    rows.sort((a,b) => {
+    const compare = (a,b) => {
+      let result = 0;
       switch (sort) {
-        case "artist": return compareText(a.artist,b.artist) || compareText(a.title,b.title);
-        case "filename": return compareText(a.fileName,b.fileName) || compareText(a.title,b.title);
-        case "size": return b.size-a.size;
-        case "duration": return b.duration-a.duration;
-        case "newest": return (b.date-a.date) || (Number(b.msgId)||0)-(Number(a.msgId)||0);
-        case "oldest": return (a.date-b.date) || (Number(a.msgId)||0)-(Number(b.msgId)||0);
+        case "artist": result = compareText(a.artist,b.artist) || compareText(a.title,b.title); break;
+        case "filename": result = compareText(a.fileName,b.fileName) || compareText(a.title,b.title); break;
+        case "size": result = b.size-a.size; break;
+        case "duration": result = b.duration-a.duration; break;
+        case "newest": result = (b.date-a.date) || (Number(b.msgId)||0)-(Number(a.msgId)||0); break;
+        case "oldest": result = (a.date-b.date) || (Number(a.msgId)||0)-(Number(b.msgId)||0); break;
         case "title":
-        default: return compareText(a.title,b.title) || compareText(a.artist,b.artist);
+        default: result = compareText(a.title,b.title) || compareText(a.artist,b.artist);
       }
-    });
-    return { rows, channels };
+      return result || a.order-b.order;
+    };
+    const keep = Math.max(1, (page-1)*limit+limit);
+    const heap = [];
+    let total = 0;
+    const worse = (a,b) => compare(a,b) > 0;
+    const siftDown = (at) => {
+      for (;;) {
+        const left=at*2+1, right=left+1;
+        let worst=at;
+        if(left<heap.length && worse(heap[left],heap[worst])) worst=left;
+        if(right<heap.length && worse(heap[right],heap[worst])) worst=right;
+        if(worst===at) break;
+        [heap[at],heap[worst]]=[heap[worst],heap[at]];
+        at=worst;
+      }
+    };
+    let order=0;
+    for (const rec of source.records?.values?.() || []) {
+      const currentOrder=order++;
+      const ext=managerFormat(rec);
+      if(format!=="all" && ext!==format) continue;
+      if(peer && String(rec.peerId)!==peer) continue;
+      const size=Number(rec.size)||0, duration=Number(rec.duration)||0;
+      if(minSize && size<minSize) continue;
+      if(maxSize && size>maxSize) continue;
+      if(minDuration && duration<minDuration) continue;
+      if(maxDuration && duration>maxDuration) continue;
+      const channel=byPeer.get(String(rec.peerId));
+      const title=rec.title||"Untitled", artist=rec.artist||"", album=rec.album||"", fileName=rec.fileName||"";
+      const sourceName=channel?.title||channel?.ref||String(rec.peerId);
+      if(q && ![title,artist,album,fileName,rec.id,rec.msgId,rec.peerId,sourceName].some(value=>String(value??"").toLowerCase().includes(q))) continue;
+      const candidate={rec,order:currentOrder,title,artist,album,fileName,format:ext,size,duration,source:sourceName,
+        peerId:String(rec.peerId),msgId:rec.msgId||0,date:Number(rec.date)||0};
+      total++;
+      if(heap.length<keep) {
+        heap.push(candidate);
+        let at=heap.length-1;
+        while(at>0) {
+          const parent=Math.floor((at-1)/2);
+          if(!worse(heap[at],heap[parent])) break;
+          [heap[at],heap[parent]]=[heap[parent],heap[at]];
+          at=parent;
+        }
+      } else if(compare(candidate,heap[0])<0) {
+        heap[0]=candidate;
+        siftDown(0);
+      }
+    }
+    heap.sort(compare);
+    const offset=(page-1)*limit;
+    return { rows:heap.slice(offset,offset+limit).map(({order,...row})=>row), total, channels };
   };
 
   if (secret) {
@@ -325,7 +354,10 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
           uniqueSongsStreamed: traffic.uniqueTrackIds.size, bytesServed: traffic.bytesServed,
           searchRequests: traffic.searchRequests, recent: traffic.recent,
           scan: source.scanProgress || { active: false, percent: 0, message: "No scan status" },
-          snapshotSaved: Boolean(source.snapshotSaved)
+          snapshotSaved: Boolean(source.snapshotSaved),
+          snapshotRestored: Boolean(source.snapshotRestored),
+          snapshotImportBytes: Number(source.snapshotImportBytes) || 0,
+          indexSource: source.snapshotRestored ? "Saved Messages export" : "local cache/current index"
         });
       } catch (e) {
         log("manager_stats_failed", { error: e.message }, true);
@@ -333,12 +365,14 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       }
     });
     app.get("/:secret/admin/songs", guard, (req, res) => {
-      const { rows, channels } = songRowsFor(req);
       const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
       const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
-      const total = rows.length, pages = Math.max(1, Math.ceil(total / limit));
+      const { rows, total, channels } = songRowsFor(req, page, limit);
+      const pages = Math.max(1, Math.ceil(total / limit));
       res.set("Cache-Control","no-store").json({
-        songs:rows.slice((page-1)*limit,page*limit), total, page, pages, limit,
+        songs:rows, total, page, pages, limit,
+        indexSource: source.snapshotRestored ? "Saved Messages export" : "local cache/current index",
+        snapshotRestored: Boolean(source.snapshotRestored),
         formats:["all","flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff","other"],
         sources:channels.map(c=>({peerId:String(c.peerId),title:c.title||c.ref}))
       });

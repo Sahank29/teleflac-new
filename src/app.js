@@ -335,7 +335,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     app.get("/:secret/admin/songs", guard, (req, res) => {
       const { rows, channels } = songRowsFor(req);
       const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
-      const limit = Math.max(10, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+      const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
       const total = rows.length, pages = Math.max(1, Math.ceil(total / limit));
       res.set("Cache-Control","no-store").json({
         songs:rows.slice((page-1)*limit,page*limit), total, page, pages, limit,

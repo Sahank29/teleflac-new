@@ -264,6 +264,8 @@ export class TelegramSource {
     this.indexing = false;
     this.scanProgress = { active: false, channel: "", pass: 0, percent: 0, checked: 0, total: 0, message: "Waiting for first scan" };
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
+    this.snapshotRestored = false; // true when the current in-memory index was restored from Saved Messages
+    this.snapshotImportBytes = 0;
     this.records = new Map(); // id -> record
     this.songs = new Map(); // songKey -> ids kept under it (each a clearly different length)
     this._bytes = 0; // combined size of all indexed songs
@@ -759,7 +761,9 @@ export class TelegramSource {
       });
       await pipeline(fs.createReadStream(gz), extractMeter, zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
       this.snapshotSaved = true;
-      logEvent("snapshot_import_completed", { bytes: fs.statSync(this.cacheFile).size });
+      this.snapshotRestored = true;
+      this.snapshotImportBytes = fs.statSync(this.cacheFile).size;
+      logEvent("snapshot_import_completed", { bytes: this.snapshotImportBytes });
     } catch (e) {
       logEvent("snapshot_import_failed", { error: e.message }, true);
       fs.rmSync(this.cacheFile, { force: true });

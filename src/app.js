@@ -227,6 +227,63 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     });
   };
  
+  // Build the manager's paginated library view from the existing in-memory index.
+  // This is deliberately read-only: it never fetches or mutates Telegram media.
+  const channelIndex = () => ({
+    byPeer: new Map((source.listChannels?.() || []).map(channel => [String(channel.peerId), channel]))
+  });
+  const songRowsFor = (req) => {
+    const channels = source.listChannels?.() || [];
+    const byPeer = new Map(channels.map(channel => [String(channel.peerId), channel]));
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const format = String(req.query.format || "all").toLowerCase();
+    const peer = String(req.query.source || "");
+    const minSize = Math.max(0, Number(req.query.minSize) || 0);
+    const maxSize = Math.max(0, Number(req.query.maxSize) || 0);
+    const minDuration = Math.max(0, Number(req.query.minDuration) || 0);
+    const maxDuration = Math.max(0, Number(req.query.maxDuration) || 0);
+    const knownFormats = new Set(["flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff"]);
+    const rows = [];
+    for (const rec of source.records?.values?.() || []) {
+      const info = formatInfo(rec.fileName, rec.mime);
+      const ext = String(info.ext || "other").toLowerCase();
+      if (format !== "all" && (format === "other" ? knownFormats.has(ext) : ext !== format)) continue;
+      if (peer && String(rec.peerId) !== peer) continue;
+      const size = Number(rec.size) || 0;
+      const duration = Number(rec.duration) || 0;
+      if (minSize && size < minSize) continue;
+      if (maxSize && size > maxSize) continue;
+      if (minDuration && duration < minDuration) continue;
+      if (maxDuration && duration > maxDuration) continue;
+      const channel = byPeer.get(String(rec.peerId));
+      const title = rec.title || "Untitled";
+      const artist = rec.artist || "";
+      const album = rec.album || "";
+      const fileName = rec.fileName || "";
+      const sourceName = channel?.title || channel?.ref || String(rec.peerId);
+      if (q && ![title,artist,album,fileName,rec.id,rec.msgId,rec.peerId,sourceName].some(value => String(value ?? "").toLowerCase().includes(q))) continue;
+      rows.push({
+        id:String(rec.id), title, artist, album, fileName, format:ext, size, duration,
+        source:sourceName, peerId:String(rec.peerId), msgId:rec.msgId || 0,
+        date:Number(rec.date) || 0
+      });
+    }
+    const sort = String(req.query.sort || "title").toLowerCase();
+    const compareText = (a,b) => String(a || "").localeCompare(String(b || ""), undefined, { sensitivity:"base" });
+    rows.sort((a,b) => {
+      switch (sort) {
+        case "artist": return compareText(a.artist,b.artist) || compareText(a.title,b.title);
+        case "size": return b.size-a.size;
+        case "duration": return b.duration-a.duration;
+        case "newest": return (b.date-a.date) || (Number(b.msgId)||0)-(Number(a.msgId)||0);
+        case "oldest": return (a.date-b.date) || (Number(a.msgId)||0)-(Number(b.msgId)||0);
+        case "title":
+        default: return compareText(a.title,b.title) || compareText(a.artist,b.artist);
+      }
+    });
+    return { rows, channels };
+  };
+
   if (secret) {
     const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
     app.get("/:secret/manage", guard, (_req, res) => res.set("Cache-Control", "no-store").type("html").send(MANAGE_HTML));

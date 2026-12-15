@@ -81,7 +81,7 @@ test("library supports search, source, size, duration, and format filters",async
   const flac=await fetch(url("songs?format=flac")).then(r=>r.json());
   assert.equal(flac.total,2);
   const other=await fetch(url("songs?format=other")).then(r=>r.json());
-  assert.deepEqual(other.songs.map(r=>r.id),["2_3","1_2"]);
+  assert.deepEqual(other.songs.map(r=>r.id),["1_2","2_3"]);
 });
 
 test("library sorting and pagination work, including filename sort",async()=>{

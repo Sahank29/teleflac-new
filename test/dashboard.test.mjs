@@ -144,3 +144,8 @@ test("invalid credentials are rejected and oversized re-index requests are bound
   const tooMany=await fetch(url("songs/reindex"),{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ids:Array.from({length:501},(_,i)=>String(i))})});
   assert.equal(tooMany.status,400);
 });
+
+test("library advertises every supported audio format",async()=>{
+  const out=await fetch(url("songs")).then(r=>r.json());
+  assert.deepEqual(out.formats,["all","flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff","other"]);
+});

@@ -159,3 +159,21 @@ test("manager browser script parses and CSV uses real row separators",async()=>{
   assert.doesNotThrow(()=>new Function(script));
   assert.ok(script.includes('.join("\\n")'),"CSV rows are separated by newline characters");
 });
+
+test("each supported audio format filter returns only its own format",async()=>{
+  const src=fixture();
+  for(const [i,ext] of ["aac","opus","m4a","ogg","wma","aif","aiff"].entries()){
+    const id="1_"+(100+i);
+    src.records.set(id,makeRecord(id,"1",100+i,"Format "+ext,"track."+ext,600+i,60+i,6000+i));
+  }
+  const local=createApp(src,{secret:SECRET,mediaSecret:"m".repeat(32),publicUrl:""});
+  const srv=await new Promise(resolve=>{const x=local.listen(0,()=>resolve(x));});
+  try{
+    const root="http://127.0.0.1:"+srv.address().port+"/"+SECRET+"/admin/songs?format=";
+    for(const ext of ["flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff"]){
+      const out=await fetch(root+ext).then(r=>r.json());
+      assert.ok(out.total>0,ext+" should return records");
+      assert.ok(out.songs.every(song=>song.format===ext),ext+" filter must not leak other formats");
+    }
+  }finally{await new Promise(resolve=>srv.close(resolve));}
+});

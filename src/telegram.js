@@ -433,7 +433,7 @@ export class TelegramSource {
       });
       // Keep the internal entity ID here: indexed records and removeChannel use it.
       const title = peer?.title || peer?.username || peer?.firstName || peer?.lastName || null;
-      return { ref, peerId: peer ? String(peer.id) : null, telegramId: markedId || value, title };
+      return { ref, peerId: peer ? String(peer.id) : null, telegramId: markedId || value, title, username: peer?.username || null };
     });
   }
 

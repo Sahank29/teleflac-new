@@ -25,7 +25,7 @@ function fixture() {
   ];
   const source = {
     ready:true, records, channels, client:{connected:true}, scanProgress:{active:false,percent:100,message:"Complete"},
-    snapshotSaved:true,
+    snapshotSaved:true, snapshotRestored:true, snapshotImportBytes:1234,
     get size(){return records.size;},
     get totalBytes(){return [...records.values()].reduce((n,r)=>n+r.size,0);},
     listChannels(){return channels;},
@@ -59,6 +59,9 @@ test("dashboard page and stats endpoint load",async()=>{
   assert.equal(stats.indexedBytes,1600);
   assert.equal(stats.telegramConnected,true);
   assert.equal(stats.snapshotSaved,true);
+  assert.equal(stats.snapshotRestored,true);
+  assert.equal(stats.snapshotImportBytes,1234);
+  assert.equal(stats.indexSource,"Saved Messages export");
 });
 
 test("source list shows resolved names and per-source counts",async()=>{
@@ -72,6 +75,9 @@ test("source list shows resolved names and per-source counts",async()=>{
 test("library supports search, source, size, duration, and format filters",async()=>{
   const search=await fetch(url("songs?q=alpha")).then(r=>r.json());
   assert.equal(search.total,2);
+  assert.equal(search.indexSource,"Saved Messages export");
+  assert.equal(search.snapshotRestored,true);
+  assert.equal(search.songs.some(row=>Object.hasOwn(row,"rec")),false);
   const sourceFilter=await fetch(url("songs?source=1")).then(r=>r.json());
   assert.equal(sourceFilter.total,3);
   const sizeFilter=await fetch(url("songs?minSize=250&maxSize=450")).then(r=>r.json());

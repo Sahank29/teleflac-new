@@ -296,7 +296,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
       const title=rec.title||"Untitled", artist=rec.artist||"", album=rec.album||"", fileName=rec.fileName||"";
       const sourceName=channel?.title||channel?.ref||String(rec.peerId);
       if(q && ![title,artist,album,fileName,rec.id,rec.msgId,rec.peerId,sourceName].some(value=>String(value??"").toLowerCase().includes(q))) continue;
-      const candidate={rec,order:currentOrder,title,artist,album,fileName,format:ext,size,duration,source:sourceName,
+      const candidate={rec,order:currentOrder,id:String(rec.id),title,artist,album,fileName,format:ext,size,duration,source:sourceName,
         peerId:String(rec.peerId),msgId:rec.msgId||0,date:Number(rec.date)||0};
       total++;
       if(heap.length<keep) {

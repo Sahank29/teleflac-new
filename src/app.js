@@ -315,7 +315,7 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
     }
     heap.sort(compare);
     const offset=(page-1)*limit;
-    return { rows:heap.slice(offset,offset+limit).map(({order,...row})=>row), total, channels };
+    return { rows:heap.slice(offset,offset+limit).map(({order,rec,...row})=>row), total, channels };
   };
 
   if (secret) {

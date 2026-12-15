@@ -10,7 +10,7 @@
     "start": "node src/index.js",
     "login": "node scripts/login.mjs",
     "channels": "node scripts/list-channels.mjs",
-    "test": "node --test test/smoke.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "big-integer": "^1.6.52",

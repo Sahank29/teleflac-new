@@ -126,6 +126,40 @@ In the manager, enter a numeric chat ID, a public `@username`, or a `t.me` link,
 
 Keep the manager URL private because the secret is part of its path.
 
+## Dashboard
+
+The protected manager provides a clear view of your TeleFLAC instance and the tools needed to maintain it.
+
+### Overview
+
+View indexed song counts, library size, streaming activity, source totals, uptime, and indexing progress at a glance.
+
+![TeleFLAC dashboard overview](docs/screenshots/overview.png)
+
+### Sources and indexing
+
+Add Telegram channels or chats by ID, username, or `t.me` link. Choose the initial indexing mode and refresh the configured source list.
+
+![TeleFLAC Telegram sources manager](docs/screenshots/sources.png)
+
+### Music library
+
+Search and filter indexed tracks, export CSV or JSON reports, find duplicates, re-index selected pages, and remove entries that are no longer needed.
+
+![TeleFLAC indexed music library](docs/screenshots/music-library.png)
+
+### Activity and diagnostics
+
+Monitor successful searches and failed streams, review recent playback events, and confirm whether the service is currently indexing.
+
+![TeleFLAC activity and diagnostics](docs/screenshots/activity.png)
+
+### Usage settings
+
+Set a monthly outbound bandwidth allowance, estimate the remaining bandwidth, and choose indexing behavior for scheduled scans and new uploads.
+
+![TeleFLAC usage settings](docs/screenshots/usage-settings.png)
+
 ## 5. Add the service to BitChord
 
 In BitChord:

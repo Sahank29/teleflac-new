@@ -1,6 +1,6 @@
-# Telegram Music Addon for BitChord
+# TeleFLAC: Telegram Music Addon for LastWave and BitChord
 
-A self-hosted server-side add-on that lets [BitChord](https://bitchord.kushagrasingh.in/docs) search for and play audio from Telegram chats and channels available to your own Telegram account.
+A self-hosted add-on server that lets [LastWave](https://github.com/Sahank29/LastWave-Native) and [BitChord](https://bitchord.kushagrasingh.in/docs) search for and play audio from Telegram chats and channels available to your own Telegram account. Both apps use the same manifest/search/stream protocol, and one server works with both at the same time.
 
 Instead of modifying BitChord or installing a patched mobile app, you deploy this service and add its private manifest URL to BitChord.
 
@@ -406,6 +406,31 @@ In BitChord:
 3. Save the source and search for a track.
 
 Anyone who has the complete URL can use the service, so do not share it publicly.
+
+## Use with LastWave
+
+LastWave plays TeleFLAC as a lossless source: when you play a song, it searches the add-on for a matching file (title, artist, length, album) and plays it instead of the YouTube stream.
+
+1. **HTTPS is required.** LastWave's Android app refuses plain-HTTP connections, so set up [HTTPS with Caddy](#https-with-caddy-recommended) first.
+2. In LastWave, open **Settings → Provider Modules** and add a streaming addon. For **Addon URL**, enter:
+
+   ```
+   https://music.example.com/YOUR-ADDON-SECRET
+   ```
+
+   (Adding `/manifest.json` at the end also works.) Tap **Connect**, then **Test connection**.
+
+How TeleFLAC answers LastWave (detected from the `X-LW-Intent` header, its User-Agent, or the `atmos` search parameter; BitChord requests are unaffected):
+
+- **Fast, local-only search.** LastWave gives every request 5 seconds and treats timeouts as a dead backend. It also searches several title/artist variants for most songs it plays. A miss is therefore answered from SQLite immediately, without Telegram's slower own search.
+- **Search results include `album`, `bitDepth`, `sampleRate`** and a `quality` label once the FLAC header has been read, so LastWave ranks 24-bit masters first.
+- **Honest quality tiers.** LastWave asks one tier at a time (`hi_res`, `lossless`, `high`, `low`, `atmos`) and moves to the next tier when one is unavailable:
+  - `hi_res` is answered only by a FLAC above 16-bit or 48 kHz. If its header hasn't been read yet, it is read on demand (up to 2.5 s).
+  - `high`/`low` are answered only by lossy files, so a FLAC is never shown as "320 kbps".
+  - `atmos` is never available, since Telegram files are stereo.
+
+  The result: a 24-bit/96 kHz FLAC shows as Hi-Res, a CD-quality FLAC as Lossless, and an MP3 as 320 kbps. Unavailable tiers answer `404`, never `5xx`.
+- The stream itself is the same signed `/media` link with Range support and pipelined Telegram chunks, so seeking works as usual.
 
 ## Verify the deployment
 

@@ -86,8 +86,13 @@ export function createApp(source, { secret, mediaSecret, publicUrl, version = "1
   const notFound = (res) => res.status(404).end();
   // After a Render cold start Telegram needs a few seconds. Wait for it (BitChord allows ~10 s per
   // source) rather than answering with an empty result that BitChord would cache for 10 minutes.
-  const waitReady = async (res) => {
-    if (source.ready || (await source.waitReady?.(8000))) return true;
+  // LastWave (Android/desktop) speaks the same addon protocol as BitChord. It is recognised by what it
+  // already sends: X-LW-Intent on stream requests, its User-Agent, or the atmos= search parameter.
+  // It gives every request 5 seconds, so it gets shorter waits and local-only search.
+  const isLastWave = (req) => Boolean(req.get("x-lw-intent")) || /lastwave/i.test(req.get("user-agent") || "") ||
+    req.query.atmos !== undefined;
+  const waitReady = async (res, ms = 8000) => {
+    if (source.ready || (await source.waitReady?.(ms))) return true;
     log("service_not_ready", { reason: "Telegram is still connecting" });
     res.set("Retry-After", "10").status(503).json({ error: "starting" });
     return false;
@@ -270,11 +275,12 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
   const search = async (req, res) => {
     const q = String(req.query.q || "").slice(0, 200).trim();
     if (!q) return res.json({ tracks: [] });
-    if (!(await waitReady(res))) return;
+    const lastWave = isLastWave(req);
+    if (!(await waitReady(res, lastWave ? 3000 : 8000))) return;
     log("search_started", { query: q });
     traffic.searchRequests++;
     try {
-      const rows = await source.search(q);
+      const rows = await source.search(q, { telegramFallback: !lastWave });
       log(rows.length ? "search_found" : "search_not_found", { query: q, count: rows.length, tracks: rows.map(r => ({ id: r.id, title: r.title, artist: r.artist, size: r.size })) });
       res.set("Cache-Control", "no-store").json({
         tracks: rows.map((r) => {
@@ -286,6 +292,11 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
             duration: r.duration || undefined,
             format: f.ext,
             audioQuality: f.lossless ? "LOSSLESS" : "HIGH",
+            // Known once the FLAC header has been read; LastWave uses them to rank hi-res masters.
+            album: r.album || undefined,
+            bitDepth: r.bitDepth || undefined,
+            sampleRate: r.sampleRate || undefined,
+            quality: qualityLabel(r) || undefined,
           };
         }),
       });
@@ -295,12 +306,33 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
     }
   };
  
+  // LastWave asks for one quality tier at a time (atmos, hi_res, lossless, high, low) and moves to the
+  // next tier on a 4xx. Answering only what the file really is keeps its quality badge honest:
+  // a 16-bit FLAC is not returned for hi_res, and a FLAC is not returned for the lossy tiers.
+  const lastWaveTierMismatch = (rec, f, tier) => {
+    if (tier === "atmos") return "Dolby Atmos is not available from Telegram files";
+    const hiRes = f.lossless && ((rec.bitDepth || 0) > 16 || (rec.sampleRate || 0) > 48000);
+    if (tier === "hi_res" && !hiRes) return "this copy is not hi-res (or its header could not be read yet)";
+    if ((tier === "high" || tier === "low") && f.lossless) return "only a lossless copy is available";
+    return null;
+  };
+
   const streamInfo = async (req, res) => {
-    if (!(await waitReady(res))) return;
-    const rec = await source.get(req.params.id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
+    const lastWave = isLastWave(req);
+    if (!(await waitReady(res, lastWave ? 3000 : 8000))) return;
+    let rec = await source.get(req.params.id).catch((e) => { log("track_lookup_failed", { error: e.message }, true); return null; });
     if (!rec) { log("stream_info_not_found", { reason: "track is not in the index" }); return notFound(res); }
     log("stream_info_requested", { title: rec.title, artist: rec.artist, size: rec.size });
     const f = formatInfo(rec.fileName, rec.mime);
+    if (lastWave) {
+      const tier = String(req.query.quality || "").toLowerCase();
+      if (tier === "hi_res" && f.lossless && source.ensureHeaderMetadata) rec = await source.ensureHeaderMetadata(rec, 2500);
+      const mismatch = lastWaveTierMismatch(rec, f, tier);
+      if (mismatch) {
+        log("stream_tier_unavailable", { title: rec.title, tier, reason: mismatch });
+        return res.set("Cache-Control", "no-store").status(404).json({ error: mismatch });
+      }
+    }
     const bitrate = rec.duration ? Math.round((rec.size * 8) / rec.duration) : undefined;
     const url = `${base(req)}/media/${encodeURIComponent(rec.id)}?${signedQuery(mediaSecret, rec.id)}`;
     const depthRate = qualityLabel(rec); // "24-bit / 96 kHz" once the FLAC header has been read

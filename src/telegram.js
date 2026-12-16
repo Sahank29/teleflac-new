@@ -977,12 +977,21 @@ export class TelegramSource {
     return this.store.searchLocal(q, 25);
   }
 
-  async search(q) {
+  /**
+   * Local search, then (optionally) Telegram's own search. LastWave calls with telegramFallback: false:
+   * it gives each request 5 seconds and searches several title/artist variants per song, so a miss must
+   * answer immediately instead of waiting on Telegram.
+   */
+  async search(q, { telegramFallback = true } = {}) {
     logEvent("search_local_started", { query: q, songs: this.size });
     let rows = this.searchLocal(q);
     if (rows.length) {
       logEvent("search_local_found", { query: q, count: rows.length });
       return rows;
+    }
+    if (!telegramFallback) {
+      logEvent("search_local_not_found", { query: q, telegramSearch: "skipped for this client" });
+      return [];
     }
     logEvent("telegram_search_started", { query: q, channels: this.peers.size });
     // Index may be incomplete or stale: ask Telegram's own search, cached briefly in a bounded cache.
@@ -1063,6 +1072,31 @@ export class TelegramSource {
         .finally(() => { this.enriching = null; });
     }
     return this.enriching;
+  }
+
+  /**
+   * Read a FLAC's header now (if the background job has not yet) so its real bit depth / sample rate can
+   * answer a quality-specific request. Waits at most timeoutMs; the read still completes and is stored
+   * if it takes longer. Returns the (possibly updated) record.
+   */
+  async ensureHeaderMetadata(rec, timeoutMs = 2500) {
+    if (!this.cfg.flacMetadata || !rec || rec.metaCheckedAt != null) return rec;
+    if (!/\.flac$/i.test(rec.fileName || "") && !/flac/i.test(rec.mime || "")) return rec;
+    this.headerReads ||= new Map();
+    let pending = this.headerReads.get(rec.id);
+    if (!pending) {
+      pending = (async () => {
+        const msg = await this.message(rec); // cached: the stream that usually follows reuses it
+        const info = this.fileInfo(msg);
+        const ctx = { sender: await this.client.getSender(info.dcId) };
+        const bytes = await this.fetchChunk(rec, info, ctx, { offset: 0, limit: FLAC_HEADER_BYTES });
+        if (!this.stopping) this.store.setHeaderMetadata(rec.id, parseFlacHeader(Buffer.from(bytes || [])));
+      })().catch((e) => logEvent("flac_header_read_failed", { title: rec.title, error: e.message }, true))
+        .finally(() => this.headerReads.delete(rec.id));
+      this.headerReads.set(rec.id, pending);
+    }
+    await Promise.race([pending, this._sleep(timeoutMs)]);
+    return this.getRecord(rec.id) || rec;
   }
 
   _sleep(ms) {

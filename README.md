@@ -38,6 +38,20 @@ You need:
 
 **Important:** The Telegram session string grants access to your Telegram account. Treat it like a password. Never put it in GitHub, screenshots, public logs, chat messages, or issue reports.
 
+## Complete setup checklist
+
+- [ ] Create a Telegram API ID and API hash.
+- [ ] Generate a TG_SESSION from the login helper on your own computer.
+- [ ] Identify at least one Telegram chat/channel and add it to TG_CHANNELS.
+- [ ] Choose an ADDON_SECRET of at least 16 characters.
+- [ ] Deploy the service with all required environment variables.
+- [ ] Mount a persistent disk and set DATA_DIR=/data if you need a local index cache on Render.
+- [ ] Confirm /health reports ready=true.
+- [ ] Open the protected manager and verify the expected sources and indexed tracks.
+- [ ] Add /YOUR-ADDON-SECRET/manifest.json to BitChord.
+- [ ] Search and play one track to verify streaming and seeking.
+- [ ] Enable the keep-alive workflow or an external uptime monitor if you use Render's free tier.
+
 ## 1. Create your Telegram session
 
 Do this on your own computer, not in a public online terminal.
@@ -76,9 +90,15 @@ The service reads the following environment variables:
 | `TG_API_ID` | Yes | Telegram API ID from my.telegram.org |
 | `TG_API_HASH` | Yes | Telegram API hash from my.telegram.org |
 | `TG_SESSION` | Yes | Your Telegram session string |
-| `TG_CHANNELS` | Recommended | Comma-separated initial list of chats/channels |
-| `ADDON_SECRET` | Yes | Private secret used in the add-on URL; use at least 16 random characters |
+| `TG_CHANNELS` | Yes | Comma-separated initial list of chats/channels |
+| `ADDON_SECRET` | Yes, unless `OPEN_ACCESS=1` | Private secret used in protected add-on URLs; use at least 16 random characters |
 | `TG_INDEX_LIMIT` | No | Maximum number of items to index per channel; default `0` means no configured cap |
+| `TG_REFRESH_MINUTES` | No | Minutes between incremental source refreshes; default `30` |
+| `DATA_DIR` | No | Directory for the local index cache; use `/data` with a Render persistent disk |
+| `PUBLIC_URL` | No | Public service base URL used in startup logs and returned links; Render's `RENDER_EXTERNAL_URL` is detected automatically |
+| `MEDIA_SECRET` | No | Stable secret for signing media URLs; if omitted, it is derived from `ADDON_SECRET` or `TG_SESSION` |
+| `PORT` | No | HTTP listen port; default `8787` |
+| `OPEN_ACCESS=1` | No | Removes URL-secret protection and exposes `/manifest.json`, `/search`, and `/stream/:id`; use only on a trusted/private network |
 
 For `TG_CHANNELS`, supported entries include a public `@username`, a `t.me` link, a numeric chat ID, or an exact chat title.
 
@@ -91,6 +111,7 @@ The service also accepts these compatibility aliases:
 | `TELEGRAM_API_HASH` | `TG_API_HASH` |
 | `TELEGRAM_SESSION_STRING` | `TG_SESSION` |
 | `TELEGRAM_CHANNEL` | `TG_CHANNELS` |
+| `TELEGRAM_CHANNELS` | `TG_CHANNELS` |
 
 The session must be a GramJS/Telethon-style string session, not a Pyrogram session string.
 
@@ -111,6 +132,17 @@ The session must be a GramJS/Telethon-style string session, not a Pyrogram sessi
 8. Open the service's `/health` endpoint to check its status.
 
 Do not put Telegram credentials or the add-on secret in source files. Add them through Render's environment-variable/secret settings.
+
+### Optional persistent disk
+
+Without a persistent disk, the service falls back to a temporary cache and may rebuild or import the index after restarts. To keep a local cache:
+
+1. In Render, add a disk to the Web Service.
+2. Choose a mount path such as `/data`.
+3. Set `DATA_DIR=/data`.
+4. Redeploy the service.
+
+The configured channel list is also restored from Telegram Saved Messages, so the persistent disk is a cache optimization rather than the only source of configured channels.
 
 ## 4. Add or manage Telegram sources
 
@@ -177,6 +209,18 @@ In BitChord:
 
 The add-on's secret URL is its access protection. Anyone who has the complete URL may be able to use the service, so do not share it publicly.
 
+## Verify the deployment
+
+Before adding the source to BitChord, verify the service directly:
+
+```text
+https://YOUR-SERVICE.onrender.com/health
+https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/manifest.json
+https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/search?q=test
+```
+
+If `health` reports `ready: true`, the Telegram client is connected. `indexed` and `channels` show the current library size and source count. A successful search response is evidence that Telegram and the add-on search route are working.
+
 ## Logs and progress
 
 The service writes readable events to the Render service logs. Events include:
@@ -214,6 +258,46 @@ A continuously running service can use nearly all of the monthly free instance h
 ## Local development and Docker
 
 A `Dockerfile` is included for container-based deployment. The Telegram login and chat-list commands above are intended to be run locally so that you can create your own session and identify your sources.
+
+For a local Node.js run, export the required variables and start the service:
+
+```bash
+TG_API_ID=your_api_id \
+TG_API_HASH=your_api_hash \
+TG_SESSION=your_session \
+TG_CHANNELS="@channel1,@channel2" \
+ADDON_SECRET="at-least-16-random-characters" \
+npm start
+```
+
+Then open `http://localhost:8787/YOUR-ADDON-SECRET/manifest.json` and `http://localhost:8787/health`.
+
+To build and run the Docker image locally:
+
+```bash
+docker build -t teleflac .
+docker run --rm -p 8787:8787 \
+  -e TG_API_ID=your_api_id \
+  -e TG_API_HASH=your_api_hash \
+  -e TG_SESSION=your_session \
+  -e TG_CHANNELS="@channel1,@channel2" \
+  -e ADDON_SECRET="at-least-16-random-characters" \
+  teleflac
+```
+
+For a persistent local cache, mount a directory and set `DATA_DIR=/data`:
+
+```bash
+docker run --rm -p 8787:8787 \
+  -v teleflac-data:/data \
+  -e DATA_DIR=/data \
+  -e TG_API_ID=your_api_id \
+  -e TG_API_HASH=your_api_hash \
+  -e TG_SESSION=your_session \
+  -e TG_CHANNELS="@channel1,@channel2" \
+  -e ADDON_SECRET="at-least-16-random-characters" \
+  teleflac
+```
 
 The service exposes these routes:
 

@@ -8,24 +8,59 @@ Instead of modifying BitChord or installing a patched mobile app, you deploy thi
 
 1. You connect the service to Telegram using a Telegram API ID, API hash, and your own session string.
 2. You configure the chats and channels that the service should use.
-3. The service indexes audio files and keeps track information for searching.
+3. The service indexes audio posts into a local SQLite database (track metadata only).
 4. BitChord sends a search request to the add-on.
 5. The add-on returns matching tracks and provides stream URLs.
-6. When BitChord plays a track, the service delivers the audio and supports HTTP byte-range requests, so the player can request portions of the file rather than requiring a complete download first.
+6. When BitChord plays a track, the service fetches the bytes from Telegram and forwards them, with HTTP byte-range support for seeking.
 
-The service is designed to stream the original Telegram audio without transcoding.
+Audio files are never downloaded or stored locally: Telegram remains the only copy of your music, and the original file is streamed without transcoding.
 
 ## Main features
 
 - Search audio in configured Telegram chats and channels.
-- Index audio files and retain track information for later searches.
+- Persistent SQLite index: survives restarts and container recreation, and scales to very large libraries without holding them in memory.
+- Incremental indexing with a per-channel checkpoint; only new posts are fetched after the first scan.
+- Duplicate detection that keeps the better copy (lossless over lossy, then the larger file).
 - Add and manage channels through a protected web manager.
-- Restore the configured channel list after a service restart.
+- Restore the configured channel list after a restart (saved in Telegram Saved Messages).
 - Fall back to Telegram's own search while indexing is incomplete.
 - Stream original audio and forward HTTP Range requests for seeking and partial playback.
-- Rebuild a track from its ID after a service restart.
-- Show readable activity in Render logs, including indexing, searches, streaming progress, and errors.
-- Display percentage progress when a reliable total is available; otherwise, show processed counts rather than a misleading percentage.
+- Rebuild a track from its ID after a restart, so old links keep working.
+- Scheduled, verified SQLite backups with rotation, and an off-site index snapshot in Saved Messages.
+- Production Docker Compose deployment for amd64 and arm64 (e.g. Oracle Cloud Ampere A1).
+
+## Architecture
+
+```
+BitChord ──HTTP──▶ Express app (src/app.js)
+                     │   /manifest.json · /search · /stream/:id · /media/:id (Range) · /health · /manage
+                     ▼
+                 TelegramSource (src/telegram.js)
+                     │            │                     │
+     search / list / dedupe       │ stream bytes         │ channel config + index snapshot
+                     ▼            ▼                     ▼
+          SQLite (src/db.js)   Telegram (GramJS)    Telegram Saved Messages
+          /data/teleflac.sqlite
+          /data/backups/*.sqlite
+```
+
+- **SQLite is the source of truth** for the index. Search, the manager's library view, per-channel counts, duplicate candidates and deletions are all SQL queries. Nothing loads the whole library into JavaScript.
+- **Memory stays bounded.** The only in-memory caches are Telegram message objects (file references expire, so they are refetched before streaming) and Telegram search fallbacks. Both are LRU caches with an entry limit and a TTL (`CACHE_MAX_ENTRIES`, `MESSAGE_CACHE_TTL_SECONDS`, `SEARCH_CACHE_TTL_SECONDS`).
+- **Writes are batched in transactions.** Scans write 500 records per transaction, and the channel checkpoint is saved only after the whole channel pass succeeds, so an interrupted scan is simply repeated. One SQLite connection (WAL mode) serializes writes, which makes concurrent requests safe. Large operations (migration, snapshot export) run in small batches and yield to the event loop between them.
+- **Search behaves exactly as before**: a song matches when all query words appear in its normalized title/artist/filename text, or at least 60% of them do. Ranking and ties are unchanged. An FTS5 trigram index narrows the candidates, and the scoring runs in SQL.
+- **The duplicate rule is unchanged.** Two files in the same channel are the same song when the title (ignoring case, punctuation, `(From …)` and a trailing `- EnVy` tag), the artists (in any order) and the length (within 2 seconds) match. Remix, Live, Reprise and similar versions stay separate. The better copy wins.
+
+### SQLite schema overview
+
+| Table | Purpose | Key columns |
+| --- | --- | --- |
+| `tracks` | One row per indexed audio post | `rid` (internal id), `id` (`<peerId>_<msgId>`, the public track id), `peer_id`, `msg_id`, `media_id`/`media_access_hash`/`media_dc_id` (Telegram document reference), `title`, `artist`, `album`, `file_name`, `mime`, `size`, `duration`, `format`, `lossless`, `sample_rate`/`bit_depth` (reserved: Telegram metadata does not include them), `views`/`likes`, `hay` (normalized search text), `song_key` (duplicate rule), `dup_key` (manager duplicate finder), `indexed_at` |
+| `tracks_fts` | FTS5 trigram index over `hay`, kept in sync by triggers | — |
+| `channels` | Per-source indexing state | `peer_id`, `ref`, `title`, `username`, `last_message_id` (incremental checkpoint), `initial_scan_mode`, `status` (`idle`/`scanning`/`failed`), `last_error`, `last_scan_started_at`, `last_success_at` |
+| `peer_totals` | Song count and bytes per channel, kept current by triggers (so `/health` and the manifest never scan) | `peer_id`, `songs`, `bytes` |
+| `meta` | Key/value metadata | `schema_version`, `created_at`, `last_index_success_at`, `last_backup`, `legacy_json_migration` (JSON import progress and result) |
+
+Indexes cover normalized search (`tracks_fts`), title and artist sorting, `peer_id`/`msg_id`, the duplicate keys, format and date. `PRAGMA user_version` holds the schema version. A database created by a newer TeleFLAC version is refused rather than modified.
 
 ## Before you start
 
@@ -33,32 +68,18 @@ You need:
 
 - A Telegram account that can access the chats/channels you want to use.
 - A Telegram API ID and API hash from [my.telegram.org/apps](https://my.telegram.org/apps).
-- A server to run the add-on. This repository includes a Dockerfile and is documented for deployment on Render.
+- A server to run the add-on: any Linux host with Docker (recommended, see [Docker Compose deployment](#docker-compose-deployment)) or Render (see [Deploy on Render](#deploy-on-render)).
 - A private add-on secret that you will use in the service URL.
 
 **Important:** The Telegram session string grants access to your Telegram account. Treat it like a password. Never put it in GitHub, screenshots, public logs, chat messages, or issue reports.
 
-## Complete setup checklist
-
-- [ ] Create a Telegram API ID and API hash.
-- [ ] Generate a TG_SESSION from the login helper on your own computer.
-- [ ] Identify at least one Telegram chat/channel and add it to TG_CHANNELS.
-- [ ] Choose an ADDON_SECRET of at least 16 characters.
-- [ ] Deploy the service with all required environment variables.
-- [ ] Mount a persistent disk and set DATA_DIR=/data if you need a local index cache on Render.
-- [ ] Confirm /health reports ready=true.
-- [ ] Open the protected manager and verify the expected sources and indexed tracks.
-- [ ] Add /YOUR-ADDON-SECRET/manifest.json to BitChord.
-- [ ] Search and play one track to verify streaming and seeking.
-- [ ] Enable the keep-alive workflow or an external uptime monitor if you use Render's free tier.
-
 ## 1. Create your Telegram session
 
-Do this on your own computer, not in a public online terminal.
+Do this on your own computer (or on your server, see below), not in a public online terminal.
 
 1. Open [my.telegram.org/apps](https://my.telegram.org/apps) and create or view your Telegram API application.
 2. Clone this repository and open its project directory.
-3. Install the project dependencies:
+3. Install the project dependencies (Node.js 22 or newer):
 
    ```bash
    npm install
@@ -71,100 +92,237 @@ Do this on your own computer, not in a public online terminal.
    ```
 
 5. Follow the prompts. The helper prints a `TG_SESSION` value when login is complete.
-6. Store that value somewhere private. You will add it to your hosting provider as a secret environment variable.
+6. Store that value somewhere private. You will put it in `.env` (Docker) or your host's secret settings (Render).
 
-To list the chats available to the logged-in account, you can run:
+To list the chats available to the logged-in account:
 
 ```bash
 TG_API_ID=your_api_id TG_API_HASH=your_api_hash TG_SESSION=your_session npm run channels
 ```
 
-Use the chat IDs or usernames shown by the helper when configuring sources. Do not publish your session string.
-
-## 2. Configure the service
-
-The service reads the following environment variables:
-
-| Variable | Required? | Purpose |
-| --- | --- | --- |
-| `TG_API_ID` | Yes | Telegram API ID from my.telegram.org |
-| `TG_API_HASH` | Yes | Telegram API hash from my.telegram.org |
-| `TG_SESSION` | Yes | Your Telegram session string |
-| `TG_CHANNELS` | Yes | Comma-separated initial list of chats/channels |
-| `ADDON_SECRET` | Yes, unless `OPEN_ACCESS=1` | Private secret used in protected add-on URLs; use at least 16 random characters |
-| `TG_INDEX_LIMIT` | No | Maximum number of items to index per channel; default `0` means no configured cap |
-| `TG_REFRESH_MINUTES` | No | Minutes between incremental source refreshes; default `30` |
-| `DATA_DIR` | No | Directory for the local index cache; use `/data` with a Render persistent disk |
-| `PUBLIC_URL` | No | Public service base URL used in startup logs and returned links; Render's `RENDER_EXTERNAL_URL` is detected automatically |
-| `MEDIA_SECRET` | No | Stable secret for signing media URLs; if omitted, it is derived from `ADDON_SECRET` or `TG_SESSION` |
-| `PORT` | No | HTTP listen port; default `8787` |
-| `OPEN_ACCESS=1` | No | Removes URL-secret protection and exposes `/manifest.json`, `/search`, and `/stream/:id`; use only on a trusted/private network |
-
-For `TG_CHANNELS`, supported entries include a public `@username`, a `t.me` link, a numeric chat ID, or an exact chat title.
-
-The service also accepts these compatibility aliases:
-
-| Alias | Same as |
-| --- | --- |
-| `URL_SECRET` | `ADDON_SECRET` |
-| `TELEGRAM_API_ID` | `TG_API_ID` |
-| `TELEGRAM_API_HASH` | `TG_API_HASH` |
-| `TELEGRAM_SESSION_STRING` | `TG_SESSION` |
-| `TELEGRAM_CHANNEL` | `TG_CHANNELS` |
-| `TELEGRAM_CHANNELS` | `TG_CHANNELS` |
+Use the chat IDs or usernames shown by the helper when configuring sources.
 
 The session must be a GramJS/Telethon-style string session, not a Pyrogram session string.
 
-## 3. Deploy on Render
+## Docker Compose deployment
+
+This is the recommended way to self-host, for example on an Oracle Cloud (OCI) Ampere A1 ARM64 instance. The image builds natively on arm64 and amd64; no compiler is needed because `better-sqlite3` ships prebuilt binaries for both.
+
+Deployment layout:
+
+```
+./
+├── docker-compose.yml
+├── .env               # your configuration (never commit)
+├── .env.example
+├── Dockerfile
+├── data/              # mounted at /data
+│   ├── teleflac.sqlite        (+ teleflac.sqlite-wal / -shm while running)
+│   └── backups/
+└── logs/              # mounted at /logs (teleflac.log, rotated)
+```
+
+### First-time setup
+
+1. Install Docker Engine and the Compose plugin ([docs.docker.com/engine/install](https://docs.docker.com/engine/install/)).
+2. Get the code and create your configuration:
+
+   ```bash
+   git clone https://github.com/Sahank29/teleflac-new.git
+   cd teleflac-new
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+3. Edit `.env` and set at least `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`, `TG_CHANNELS` and `ADDON_SECRET` (for example from `openssl rand -hex 24`).
+
+   If you don't have a session yet, set `TG_API_ID` and `TG_API_HASH` first, then create one on the server:
+
+   ```bash
+   docker compose build
+   docker compose run --rm --no-deps teleflac node scripts/login.mjs
+   ```
+
+   Copy the printed `TG_SESSION=…` line into `.env`. To list your chats:
+
+   ```bash
+   docker compose run --rm --no-deps teleflac node scripts/list-channels.mjs
+   ```
+
+4. Create the persistent folders, owned by the user the container runs as:
+
+   ```bash
+   mkdir -p data/backups logs
+   id -u; id -g          # put these in .env as TELEFLAC_UID / TELEFLAC_GID if they are not 1000
+   ```
+
+   Create the folders before the first `up`. If Docker creates them, they are owned by root and the container (non-root) cannot write to them. To fix that afterwards, run `sudo chown -R "$(id -u):$(id -g)" data logs`.
+
+5. Start it:
+
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f teleflac
+   curl -s http://localhost:8787/health
+   ```
+
+   `/health` answers immediately. `ready` becomes `true` once Telegram is connected.
+
+6. Make the port reachable from your phone:
+   - **OCI:** add an ingress rule for TCP 8787 (or your `HTTP_PORT`) to the subnet's security list. OCI's Ubuntu images also ship host firewall rules that reject new ports, so allow the port there too (for example with `iptables` plus `netfilter-persistent save`).
+   - **Behind a reverse proxy** (recommended for HTTPS): set `HTTP_BIND=127.0.0.1` in `.env`, point Caddy/nginx at `127.0.0.1:8787`, and set `PUBLIC_URL=https://your-domain`.
+
+7. Add `http(s)://YOUR-HOST:PORT/YOUR-ADDON-SECRET/manifest.json` to BitChord (see [Add the service to BitChord](#5-add-the-service-to-bitchord)).
+
+What Compose configures:
+
+- A persistent bind mount for `/data` (database, WAL files, backups) and `/logs`, so everything survives `docker compose down`, rebuilds and container recreation.
+- `restart: unless-stopped`, and a health check that calls the real `/health` endpoint.
+- Graceful shutdown: on `docker compose stop`/`down`, TeleFLAC stops accepting requests, gives open streams 5 seconds, then disconnects Telegram, checkpoints the WAL and closes SQLite. `stop_grace_period` is 30 seconds.
+- Only the HTTP port is published. The container runs as a non-root user with a read-only root filesystem, `/tmp` as tmpfs, all capabilities dropped and `no-new-privileges`. Memory is capped by `TELEFLAC_MEMORY_LIMIT` (default `1g`).
+- Credentials come only from `.env`; nothing secret is in the image or the compose file.
+
+### Updating the application
+
+```bash
+cd teleflac-new
+docker compose exec teleflac node scripts/backup.mjs   # optional: fresh backup before updating
+git pull
+docker compose up -d --build
+docker compose logs -f teleflac
+```
+
+The database in `./data` is kept. Schema changes are applied automatically on start. Old images can be removed with `docker image prune` (dangling images only). Never use `docker system prune --volumes` or delete `./data` to "clean up".
+
+## Configuration
+
+All settings are environment variables (`.env` for Docker Compose). Existing names and aliases from earlier versions keep working.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TG_API_ID` | required | Telegram API ID from my.telegram.org |
+| `TG_API_HASH` | required | Telegram API hash |
+| `TG_SESSION` | required | Telegram string session |
+| `TG_CHANNELS` | required | Comma-separated initial chats/channels: `@username`, `t.me` link, numeric id, or exact title |
+| `ADDON_SECRET` | required unless `OPEN_ACCESS=1` | At least 16 random characters; part of the private URLs |
+| `OPEN_ACCESS` | `0` | `1` exposes `/manifest.json`, `/search`, `/stream/:id` without a secret (trusted networks only) |
+| `MEDIA_SECRET` | derived | Signs `/media` links; derived from `ADDON_SECRET` (or `TG_SESSION` in open mode) |
+| `PUBLIC_URL` | auto | Public base URL used in returned stream links (`RENDER_EXTERNAL_URL` is detected) |
+| `PORT` | `8787` | HTTP port inside the container/process |
+| `HTTP_PORT` / `HTTP_BIND` | `8787` / `0.0.0.0` | Host port and interface published by Compose |
+| `TG_REFRESH_MINUTES` | `30` | Minutes between incremental scans |
+| `TG_INDEX_LIMIT` | `0` | Accepted for compatibility; the indexer does not currently apply a per-channel cap |
+| `DATA_DIR` | temp folder | Persistent data folder (Compose: `/data`). Unset = temporary (e.g. Render without a disk) |
+| `DB_PATH` (`SQLITE_PATH`) | `<DATA_DIR>/teleflac.sqlite` | SQLite database file |
+| `DB_BUSY_TIMEOUT_MS` | `5000` | How long SQLite waits for a lock before failing |
+| `BACKUP_DIR` | `<database folder>/backups` | Where backups are written |
+| `BACKUP_INTERVAL_HOURS` | `24` | Scheduled backup interval; `0` disables scheduled backups |
+| `BACKUP_RETENTION` | `7` | Number of backups kept |
+| `CACHE_MAX_ENTRIES` | `500` | Max entries per in-memory cache |
+| `MESSAGE_CACHE_TTL_SECONDS` | `600` | Lifetime of cached Telegram message objects |
+| `SEARCH_CACHE_TTL_SECONDS` | `300` | Lifetime of cached Telegram search fallbacks |
+| `SNAPSHOT_UPLOAD` (`TG_SNAPSHOT_UPLOAD`) | `1` | Upload a compressed index snapshot to Saved Messages when the index changed |
+| `SNAPSHOT_RESTORE` | `1` | Restore the newest snapshot automatically when the database is empty |
+| `SNAPSHOT_KEEP` | `2` | Snapshots kept in Saved Messages |
+| `LOG_DIR` | unset | Also write logs to `LOG_DIR/teleflac.log` (Compose: `/logs`) |
+| `LOG_MAX_MB` / `LOG_MAX_FILES` | `10` / `5` | Log rotation size and number of files |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `25` | Hard limit for graceful shutdown |
+| `TELEFLAC_UID` / `TELEFLAC_GID` | `1000` | Compose only: user/group that owns `./data` and `./logs` |
+| `TELEFLAC_MEMORY_LIMIT` | `1g` | Compose only: container memory limit |
+
+Compatibility aliases: `URL_SECRET` = `ADDON_SECRET`, `TELEGRAM_API_ID` = `TG_API_ID`, `TELEGRAM_API_HASH` = `TG_API_HASH`, `TELEGRAM_SESSION_STRING` = `TG_SESSION`, `TELEGRAM_CHANNEL` / `TELEGRAM_CHANNELS` = `TG_CHANNELS`.
+
+## How indexing behaves
+
+- **First scan of a channel:** every audio post is indexed. With the one-time popularity mode chosen in the manager, only posts with more than 5 reactions or above-average views are kept on that first pass.
+- **Later scans** (every `TG_REFRESH_MINUTES`, on manual scan, and after adding a channel) fetch only messages newer than the channel's checkpoint (`channels.last_message_id`). Every new audio post is indexed, without filters.
+- The checkpoint advances only after a channel's pass completes. If the scan fails, the service restarts, or the channel is removed mid-scan, nothing is checkpointed and the next scan repeats safely. Duplicates are resolved by the duplicate rule.
+- **Search fallback:** if the local index has no match (for example, the first scan is still running), Telegram's own search is used, and the results are added to the index.
+- **Persistence:** the index lives in SQLite, so a restart resumes from the checkpoints instead of rescanning. Records of a channel that is no longer configured (for example, removed from `TG_CHANNELS`) are hidden from search but kept, so re-adding the channel continues from its checkpoint. Removing a channel in the manager deletes its records and checkpoint.
+- **Saved Messages snapshot:** after the index changes, a gzipped snapshot (caption `teleflac-index-v1`) is uploaded to your Saved Messages, and the newest `SNAPSHOT_KEEP` are kept. It uses the same JSON format as earlier versions, so old and new versions can restore each other's snapshots. When the database is empty (new server, Render without a disk), the newest snapshot is imported automatically.
+
+## Persistent storage
+
+- Everything persistent lives under `DATA_DIR` (Compose: `./data` on the host). SQLite runs in WAL mode, so `teleflac.sqlite-wal` and `teleflac.sqlite-shm` sit next to the database while it is running. Keep the three files together and never copy them while TeleFLAC is running; use the backup command instead.
+- Size guide: about 0.8 KB per track including indexes (roughly 150 MB for 200,000 tracks), plus backups (`BACKUP_RETENTION` × database size). Audio is never stored.
+- Typical memory use is well under the default 1 GB limit, even for large libraries. Search and listings read from SQLite, and SQLite's page cache is capped at 8 MB.
+
+## Backup and restore
+
+**Automatic backups** run every `BACKUP_INTERVAL_HOURS` (default 24) using SQLite's online backup API. This is safe while TeleFLAC is reading and writing, and it includes data still in the WAL. Each backup is written as a `.partial` file and integrity-checked before it is renamed to `teleflac-YYYYMMDDTHHMMSSmmmZ.sqlite`. The newest `BACKUP_RETENTION` are kept. Rotation only deletes files matching that name pattern and never touches the primary database.
+
+**Back up now:**
+
+```bash
+docker compose exec teleflac node scripts/backup.mjs
+```
+
+(The manager API also accepts `POST /<ADDON_SECRET>/admin/backup`.)
+
+**Restore:**
+
+```bash
+docker compose stop teleflac
+docker compose run --rm --no-deps teleflac node scripts/restore.mjs          # lists backups, newest first
+docker compose run --rm --no-deps teleflac node scripts/restore.mjs latest   # or a file name from the list
+docker compose start teleflac
+```
+
+The restore tool checks the backup's integrity first. It then moves the current `teleflac.sqlite` (with its `-wal`/`-shm`) aside as `teleflac.sqlite.pre-restore-<time>`; nothing is deleted. It refuses to run while TeleFLAC is running: a heartbeat file is touched every minute, and a fresh heartbeat blocks the restore. If the app was killed and you are sure it is stopped, add `--force`. After a restore, the next scan continues from the restored checkpoints and picks up anything posted since.
+
+**Off-site copy:** keep a copy of `./data/backups` elsewhere (e.g. `rsync` or object storage). The Saved Messages snapshot is a second off-site copy of the index.
+
+Outside Docker, the same commands are `npm run backup` and `npm run restore -- latest`, using `DATA_DIR`/`DB_PATH`/`BACKUP_DIR` from the environment.
+
+## Migration from the old JSON index
+
+Earlier versions kept the index in `DATA_DIR/index-v1.json` and in the Saved Messages snapshot. Migration is automatic:
+
+- **Persistent disk with `index-v1.json`:** put the file in the data folder (Compose: `./data/index-v1.json`) before the first start of this version. On startup it is streamed into SQLite in batched transactions. It is then verified: every legacy record must be in the database, or be represented by the copy the duplicate rule kept. Channel checkpoints and pending initial scan modes are imported too. Only after verification succeeds is the file renamed to `index-v1.json.migrated-<time>`; it is never deleted.
+- **No local file (e.g. moving from Render to a new server):** when the database is empty, the newest Saved Messages snapshot is downloaded and imported the same way. Your existing index and checkpoints come along, so there is no full rescan.
+- **Interrupted migration:** progress is committed with each batch. The next start resumes where it stopped, and the import is idempotent, so records are never duplicated. Checkpoints are written only after a verified import, so incremental scans never skip unindexed messages.
+- **Failed migration** (e.g. a truncated file): the JSON file is kept, the error is logged (`Legacy Migration Failed`), and scans continue normally. Fix or replace the file and restart.
+- **Manual import** of another file:
+
+  ```bash
+  docker compose run --rm --no-deps teleflac node scripts/migrate-json.mjs /data/old-index-v1.json
+  ```
+
+The first start imports about 4,000 tracks per second (≈1 minute for 200,000). Searches answer `503 Retry-After` until it finishes.
+
+## Deploy on Render
+
+Render still works as before. Without a persistent disk, the database lives in a temporary folder and is rebuilt from the Saved Messages snapshot on each start.
 
 1. Push this repository to your GitHub account.
-2. Open the [Render dashboard](https://dashboard.render.com/).
-3. Choose **New → Web Service** and connect this repository.
-4. Let Render use the repository's included `Dockerfile`.
-5. Add the environment variables from the table above in the service's **Environment** settings.
-6. Set the health check path to:
+2. In the [Render dashboard](https://dashboard.render.com/), choose **New → Web Service** and connect the repository; Render uses the included `Dockerfile`.
+3. Add the required environment variables (see [Configuration](#configuration)) as secrets.
+4. Set the health check path to `/health` and deploy.
 
-   ```
-   /health
-   ```
+Optional persistent disk: add a disk mounted at `/data` and set `DATA_DIR=/data`. The SQLite database then survives restarts and no snapshot import is needed.
 
-7. Deploy the service and wait for it to finish starting.
-8. Open the service's `/health` endpoint to check its status.
+### Keeping a free Render service awake
 
-Do not put Telegram credentials or the add-on secret in source files. Add them through Render's environment-variable/secret settings.
-
-### Optional persistent disk
-
-Without a persistent disk, the service falls back to a temporary cache and may rebuild or import the index after restarts. To keep a local cache:
-
-1. In Render, add a disk to the Web Service.
-2. Choose a mount path such as `/data`.
-3. Set `DATA_DIR=/data`.
-4. Redeploy the service.
-
-The configured channel list is also restored from Telegram Saved Messages, so the persistent disk is a cache optimization rather than the only source of configured channels.
+`.github/workflows/keepalive.yml` pings the service's `/health` endpoint on a schedule. Optionally add a repository secret `ADDON_URL` with your service base URL or manifest URL. An external uptime monitor works too. GitHub may pause scheduled workflows in inactive repositories, so check the Actions tab if pings stop.
 
 ## 4. Add or manage Telegram sources
 
 Open the manager page in your browser:
 
 ```
-https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/manage
+https://YOUR-HOST/YOUR-ADDON-SECRET/manage
 ```
 
-Replace the placeholders with your Render service hostname and the exact `ADDON_SECRET` value.
-
-In the manager, enter a numeric chat ID, a public `@username`, or a `t.me` link, then choose **Add channel**. The service resolves the source, saves the channel list in Telegram Saved Messages, and begins indexing it. The saved list is restored after a Render restart.
-
-Keep the manager URL private because the secret is part of its path.
+Enter a numeric chat ID, a public `@username`, or a `t.me` link, then choose **Add channel**. The service resolves the source, saves the channel list in Telegram Saved Messages, and begins indexing it. Keep the manager URL private because the secret is part of its path.
 
 ## Dashboard
 
-The protected manager provides a clear view of your TeleFLAC instance and the tools needed to maintain it.
+The protected manager provides a view of your TeleFLAC instance and the tools needed to maintain it. All library views are paginated and filtered in SQLite.
 
 ### Overview
 
-View indexed song counts, library size, streaming activity, source totals, uptime, and indexing progress at a glance.
+Indexed song counts, library size, streaming activity, source totals, uptime, and indexing progress.
 
 ![TeleFLAC dashboard overview](docs/screenshots/overview.png)
 
@@ -176,7 +334,7 @@ Add Telegram channels or chats by ID, username, or `t.me` link. Choose the initi
 
 ### Music library
 
-Search and filter indexed tracks, export CSV or JSON reports, find duplicates, re-index selected pages, and remove entries that are no longer needed.
+Search and filter indexed tracks, export CSV or JSON reports, find duplicates, re-index selected pages, and remove entries that are no longer needed (index entries only; Telegram files are never deleted).
 
 ![TeleFLAC indexed music library](docs/screenshots/music-library.png)
 
@@ -188,7 +346,7 @@ Monitor successful searches and failed streams, review recent playback events, a
 
 ### Usage settings
 
-Set a monthly outbound bandwidth allowance, estimate the remaining bandwidth, and choose indexing behavior for scheduled scans and new uploads.
+Set a monthly outbound bandwidth allowance, estimate the remaining bandwidth, and review indexing behavior.
 
 ![TeleFLAC usage settings](docs/screenshots/usage-settings.png)
 
@@ -196,169 +354,115 @@ Set a monthly outbound bandwidth allowance, estimate the remaining bandwidth, an
 
 In BitChord:
 
-1. Open **Settings**.
-2. Go to **Sources**.
-3. Choose **Add an addon**.
-4. Paste your manifest URL:
+1. Open **Settings → Sources → Add an addon**.
+2. Paste your manifest URL:
 
    ```
-   https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/manifest.json
+   https://YOUR-HOST/YOUR-ADDON-SECRET/manifest.json
    ```
 
-5. Save the source and search for a track.
+3. Save the source and search for a track.
 
-The add-on's secret URL is its access protection. Anyone who has the complete URL may be able to use the service, so do not share it publicly.
+Anyone who has the complete URL can use the service, so do not share it publicly.
 
 ## Verify the deployment
 
-Before adding the source to BitChord, verify the service directly:
-
-```text
-https://YOUR-SERVICE.onrender.com/health
-https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/manifest.json
-https://YOUR-SERVICE.onrender.com/YOUR-ADDON-SECRET/search?q=test
-```
-
-If `health` reports `ready: true`, the Telegram client is connected. `indexed` and `channels` show the current library size and source count. A successful search response is evidence that Telegram and the add-on search route are working.
-
-## Logs and progress
-
-The service writes readable events to the Render service logs. Events include:
-
-- Startup, Telegram connection, and reconnect attempts.
-- Channel configuration and source restoration.
-- Cache and snapshot loading/saving.
-- Initial and incremental indexing.
-- Search requests and search results.
-- Stream setup, byte-range progress, completion, interruption, and errors.
-
-Long-running operations show a percentage when the total amount of work is known. If the total is not known, logs show processed counts instead. Search log entries can include track names, artists, and file sizes.
-
-To inspect activity, open your service in Render and select **Logs**.
-
-## How indexing behaves
-
-- On first start, the service indexes audio files in configured channels.
-- By default, `TG_INDEX_LIMIT=0` means there is no per-channel indexing cap. Set a positive number to limit how many items are indexed per channel.
-- While indexing is incomplete, searches can fall back to Telegram's own search.
-- The free Render plan can put an idle service to sleep. When it wakes, Telegram may need to reconnect and the service may need to rebuild its index.
-
-## Keeping a free Render service awake
-
-The repository includes `.github/workflows/keepalive.yml`, which pings the service health endpoint on a schedule. It defaults to the service URL documented in the workflow. You can optionally add a GitHub repository secret named `ADDON_URL` containing your service base URL or full add-on manifest URL; the workflow extracts the host and pings `/health`.
-
-You can also use an external uptime monitor to request:
-
-```
-https://YOUR-SERVICE.onrender.com/health
-```
-
-A continuously running service can use nearly all of the monthly free instance hours. GitHub may pause scheduled workflows after a long period without repository activity, so check the Actions tab if the keep-alive stops running.
-
-## Local development and Docker
-
-A `Dockerfile` is included for container-based deployment. The Telegram login and chat-list commands above are intended to be run locally so that you can create your own session and identify your sources.
-
-For a local Node.js run, export the required variables and start the service:
-
 ```bash
-TG_API_ID=your_api_id \
-TG_API_HASH=your_api_hash \
-TG_SESSION=your_session \
-TG_CHANNELS="@channel1,@channel2" \
-ADDON_SECRET="at-least-16-random-characters" \
-npm start
+curl -s https://YOUR-HOST/health
+curl -s https://YOUR-HOST/YOUR-ADDON-SECRET/manifest.json
+curl -s "https://YOUR-HOST/YOUR-ADDON-SECRET/search?q=test"
 ```
 
-Then open `http://localhost:8787/YOUR-ADDON-SECRET/manifest.json` and `http://localhost:8787/health`.
+If `health` reports `ready: true`, the Telegram client is connected. `indexed` and `channels` show the current library size and source count.
 
-To build and run the Docker image locally:
-
-```bash
-docker build -t teleflac .
-docker run --rm -p 8787:8787 \
-  -e TG_API_ID=your_api_id \
-  -e TG_API_HASH=your_api_hash \
-  -e TG_SESSION=your_session \
-  -e TG_CHANNELS="@channel1,@channel2" \
-  -e ADDON_SECRET="at-least-16-random-characters" \
-  teleflac
-```
-
-For a persistent local cache, mount a directory and set `DATA_DIR=/data`:
-
-```bash
-docker run --rm -p 8787:8787 \
-  -v teleflac-data:/data \
-  -e DATA_DIR=/data \
-  -e TG_API_ID=your_api_id \
-  -e TG_API_HASH=your_api_hash \
-  -e TG_SESSION=your_session \
-  -e TG_CHANNELS="@channel1,@channel2" \
-  -e ADDON_SECRET="at-least-16-random-characters" \
-  teleflac
-```
-
-The service exposes these routes:
+Routes:
 
 | Route | Purpose |
 | --- | --- |
 | `GET /<secret>/manifest.json` | BitChord add-on manifest |
 | `GET /<secret>/search?q=<query>` | Search for tracks |
 | `GET /<secret>/stream/<id>` | Resolve a track for playback |
-| `GET /media/<id>` | Serve audio bytes using signed media URLs |
+| `GET /media/<id>` | Serve audio bytes (signed, short-lived URLs; HTTP Range) |
 | `GET /health` | Health check |
-| `GET /<secret>/manage` | Protected channel manager |
+| `GET /<secret>/manage` | Protected manager |
+| `POST /<secret>/admin/backup` | Create a database backup now |
+
+## Logs and progress
+
+Readable events are written to stdout (`docker compose logs -f teleflac`, or Render's **Logs**) and, with `LOG_DIR` set, to `logs/teleflac.log` (rotated). Events include startup and reconnects, channel configuration, migration and snapshot progress, indexing, searches, stream progress, backups and errors. Long operations show a percentage when the total is known, and processed counts otherwise. The Telegram session and secrets are never logged.
 
 ## Troubleshooting
 
-**The service says Telegram setup is required**
-- Check that `TG_API_ID`, `TG_API_HASH`, and `TG_SESSION` are set correctly in Render.
-- Confirm that the session string is complete and belongs to the account you intend to use.
-- Redeploy after changing environment variables.
+**`[CONFIG ERROR] Could not open the SQLite database` or `SQLITE_CANTOPEN` / `EACCES`**
+- `./data` is not writable by the container user. Run `sudo chown -R "$(id -u):$(id -g)" data logs` and make sure `TELEFLAC_UID`/`TELEFLAC_GID` in `.env` match `id -u`/`id -g`.
+
+**`Could not locate the bindings file` / better-sqlite3 fails to load**
+- Prebuilt binaries cover linux x64/arm64 (glibc and musl), macOS and Windows on Node 22+. On another platform, install build tools (python3, make, g++) and run `npm rebuild better-sqlite3 --ignore-scripts=false`. (The repository's `.npmrc` sets `ignore-scripts=true` so installs use the prebuilds instead of compiling.)
+
+**`SQLITE_BUSY: database is locked`**
+- Another process holds a write lock (for example a second TeleFLAC container on the same `./data`). Run only one instance per database. Raising `DB_BUSY_TIMEOUT_MS` helps with slow disks.
+
+**`Database schema N is newer than this TeleFLAC build`**
+- The database was opened by a newer version. Update the application, or restore a backup made by this version.
+
+**The container is `unhealthy` or restarting**
+- `docker compose logs --tail=100 teleflac`. Check for `[CONFIG ERROR]` (missing variables) and `[Startup Failed]` (Telegram session not logged in: run the login helper again).
+
+**The service says the Telegram session is not logged in**
+- Create a new session with the login helper and update `TG_SESSION`, then `docker compose up -d`.
 
 **No channels or tracks appear**
-- Check the manager page and confirm that sources were added successfully.
-- Verify that the Telegram account can access those chats/channels.
-- Check Render logs for connection or indexing errors.
-- Remember that the first indexing pass may take time. Search fallback may be used while indexing is incomplete.
+- Check the manager and the logs (`Channel Resolve Failed`, `Index Failed`). Verify that the account can access the channels. The first scan of a large channel can take a while; search falls back to Telegram meanwhile.
+
+**Searches answer 503 right after an upgrade**
+- The one-time JSON migration is running (`Legacy Migration Progress` in the logs). Wait for `Legacy Migration Completed`.
 
 **A search result appears but playback fails**
-- Check the Render logs for the stream request and any Telegram errors.
-- Confirm that the service is awake and Telegram is connected.
-- Try the track again after the service has finished starting.
+- Check the logs for the stream request and Telegram errors (`Stream Message Failed`, `Telegram File Chunk Failed`). File references are refetched automatically on the next attempt.
 
-**The first search after an idle period fails**
-- A free Render instance may be waking from sleep. Wait for the service to become healthy, then search again.
-- Check the `/health` endpoint and Render logs.
+**The phone cannot reach the server (OCI)**
+- Open the port in the OCI security list and in the host firewall, and check `HTTP_BIND` (`127.0.0.1` only accepts local connections, e.g. from a reverse proxy).
 
-**The manager or manifest URL does not work**
-- Check the service hostname and `ADDON_SECRET` carefully.
-- Use the exact secret path configured in Render.
-- Do not include extra spaces in environment-variable values.
+**I want to start over with an empty index**
+- `docker compose stop teleflac`, move `data/teleflac.sqlite*` somewhere safe (don't delete backups), set `SNAPSHOT_RESTORE=0` if you don't want the Saved Messages snapshot imported, then `docker compose start teleflac`.
+
+## Local development
+
+```bash
+npm install
+npm test
+DATA_DIR=./data TG_API_ID=… TG_API_HASH=… TG_SESSION=… TG_CHANNELS=@channel ADDON_SECRET=… npm start
+```
+
+A plain `docker run` also works:
+
+```bash
+docker build -t teleflac .
+docker run --rm -p 8787:8787 -v "$PWD/data:/data" -e DATA_DIR=/data --env-file .env teleflac
+```
 
 ## Known limitations
 
-- The server-side add-on does not include every feature of the on-device Telegram music patch. Features requiring phone-side integration or TDLib—such as cue-sheet splitting, ZIP albums, fake-lossless detection, in-app settings, Keystore storage, and cover art—are not ported.
+- The server-side add-on does not include every feature of the on-device Telegram music patch. Features requiring phone-side integration or TDLib, such as cue-sheet splitting, ZIP albums, fake-lossless detection, in-app settings, Keystore storage and cover art, are not ported.
+- Telegram's audio metadata has no album, sample rate or bit depth. The `album`, `sample_rate` and `bit_depth` columns exist but stay empty unless a future version reads them.
 - The add-on does not set BitChord's `bitchordAuth` value, so BitChord may show an **Outdated addon** notice. The private secret URL is the service's access protection.
-- The Telegram layer should be tested with your own account after deployment. Use `/health` and the Render logs to verify the connection and playback.
+- Test the Telegram layer with your own account after deployment. Use `/health` and the logs to verify the connection and playback.
 
 ## Security checklist
 
-- [ ] Keep `TG_SESSION`, `TG_API_HASH`, and `ADDON_SECRET` out of Git.
-- [ ] Store credentials as hosting-provider secrets/environment variables.
+- [ ] Keep `TG_SESSION`, `TG_API_HASH`, and `ADDON_SECRET` out of Git (`.env` is in `.gitignore`; `chmod 600 .env`).
 - [ ] Do not share the manager URL or manifest URL publicly.
+- [ ] Prefer HTTPS through a reverse proxy with `HTTP_BIND=127.0.0.1`.
 - [ ] Revoke an exposed Telegram session in Telegram under **Settings → Devices**, then create a new session.
 - [ ] Rotate `ADDON_SECRET` if the private URL is exposed, and update the BitChord add-on URL.
+- [ ] Backups contain your index (titles, channel ids), not credentials. Still, store off-site copies privately.
 
 ## Tests and license
-
-Run the repository's smoke test with:
 
 ```bash
 npm test
 ```
 
-The smoke test uses a fake source; it does not replace a live Telegram account test.
+The suite covers fresh database setup, JSON migration (including interrupted and failed imports), duplicate detection and search (compared against the previous in-memory implementation), pagination, incremental indexing and checkpoints, restart persistence, the Saved Messages snapshot round trip, backup and restore, HTTP Range streaming, concurrent database access, cache limits and API compatibility. It uses a fake Telegram client, so it does not replace a test with your own account.
 
 This project is licensed under the MIT License. See [LICENSE](./LICENSE) and [NOTICE.md](./NOTICE.md).

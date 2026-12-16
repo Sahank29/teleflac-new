@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
+import { LibraryStore } from "../src/db.js";
 
 const SECRET = "dashboard-test-secret-123";
 const makeRecord = (id, peerId, msgId, title, fileName, size, duration, date, artist = "Test Artist") => ({
@@ -18,24 +19,34 @@ function fixture() {
     ["2_2", makeRecord("2_2","2",2,"Delta","delta.mp3",400,40,4000)],
     ["2_3", makeRecord("2_3","2",3,"Epsilon","epsilon.unknown",500,50,5000)]
   ]);
+  // Backed by a real SQLite store, so these tests exercise the same queries as production.
+  const store = new LibraryStore(":memory:");
+  for (const rec of records.values()) store.addRecord(rec);
   let scanCalls = 0;
   const channels = [
     {ref:"@demoone",peerId:"1",telegramId:"-1001",title:"Demo One",username:"demoone"},
     {ref:"@demotwo",peerId:"2",telegramId:"-1002",title:"Demo Two",username:"demotwo"}
   ];
   const source = {
-    ready:true, records, channels, client:{connected:true}, scanProgress:{active:false,percent:100,message:"Complete"},
+    ready:true, store, channels, client:{connected:true}, scanProgress:{active:false,percent:100,message:"Complete"},
     snapshotSaved:true, snapshotRestored:true, snapshotImportBytes:1234,
-    get size(){return records.size;},
-    get totalBytes(){return [...records.values()].reduce((n,r)=>n+r.size,0);},
+    // Test-only view of the store with the Map-like calls these tests use.
+    records:{ has:id=>store.has(id), get:id=>store.get(id), set:(id,rec)=>store.addRecord(rec) },
+    get size(){return store.count;},
+    get totalBytes(){return store.bytes;},
     listChannels(){return channels;},
-    async search(q){return [...records.values()].filter(r=>r.title.toLowerCase().includes(q.toLowerCase()));},
-    async get(id){return records.get(id)||null;},
-    async *stream(id,start,end){const rec=records.get(id);if(!rec)return;yield Buffer.alloc(Math.max(0,Math.min(end-start+1,rec.size)),7);},
-    async deleteIndexed(ids){let removed=0;for(const id of ids){if(records.delete(id))removed++;}return {removed,indexedSongsRemaining:records.size};},
-    async reindexRecords(ids){return {indexed:ids.length,missing:0,indexedSongs:records.size};},
+    getRecord(id){return store.get(id);},
+    listSongs(filters,list){return store.listSongs(filters,list);},
+    channelStats(){return store.channelStats();},
+    duplicateCandidates(n){return store.duplicateCandidates(n);},
+    idsByFormat(f){return store.idsByFormat(f);},
+    async search(q){return store.searchLocal(q);},
+    async get(id){return store.get(id);},
+    async *stream(id,start,end){const rec=store.get(id);if(!rec)return;yield Buffer.alloc(Math.max(0,Math.min(end-start+1,rec.size)),7);},
+    async deleteIndexed(ids){const removed=store.removeMany(ids);return {removed,indexedSongsRemaining:store.count};},
+    async reindexRecords(ids){return {indexed:ids.length,missing:0,indexedSongs:store.count};},
     async addChannel(ref,initialMode){return {added:true,ref,peerId:"3",title:"Added Channel",initialMode};},
-    async removeChannel(ref){return {removed:true,ref,removedSongs:0,indexedSongsRemaining:records.size};},
+    async removeChannel(ref){return {removed:true,ref,removedSongs:0,indexedSongsRemaining:store.count};},
     indexAll(){scanCalls++;return Promise.resolve();},
     get scanCalls(){return scanCalls;}
   };

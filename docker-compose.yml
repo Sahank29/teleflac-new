@@ -1,0 +1,56 @@
+# TeleFLAC production deployment.
+#   cp .env.example .env    # then fill in your Telegram credentials and ADDON_SECRET
+#   mkdir -p data/backups logs
+#   docker compose up -d --build
+# See README.md ("Docker Compose deployment") for first-time setup, updates, backups and restores.
+name: teleflac
+
+services:
+  teleflac:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: teleflac:local
+    container_name: teleflac
+    restart: unless-stopped
+    init: true                      # forwards SIGTERM to Node and reaps zombie processes
+    # Run as the owner of ./data and ./logs on the host (check with `id -u` / `id -g`).
+    user: "${TELEFLAC_UID:-1000}:${TELEFLAC_GID:-1000}"
+    env_file:
+      - .env                        # credentials and tuning; never commit this file
+    environment:
+      # Container paths. Leave these as they are; change the host side in `volumes` instead.
+      DATA_DIR: /data
+      DB_PATH: /data/teleflac.sqlite
+      BACKUP_DIR: /data/backups
+      LOG_DIR: /logs
+      SQLITE_TMPDIR: /tmp
+      PORT: ${PORT:-8787}
+    ports:
+      # Only the HTTP port is published. Set HTTP_BIND=127.0.0.1 when a reverse proxy on the same host
+      # (Caddy, nginx) terminates HTTPS in front of TeleFLAC.
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-8787}:${PORT:-8787}"
+    volumes:
+      - ./data:/data                # teleflac.sqlite (+ -wal/-shm) and backups/ — survives recreation
+      - ./logs:/logs                # teleflac.log, rotated by LOG_MAX_MB / LOG_MAX_FILES
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${TELEFLAC_MEMORY_LIMIT:-1g}
+    stop_signal: SIGTERM
+    stop_grace_period: 30s          # TeleFLAC closes HTTP, Telegram and SQLite within ~25 s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

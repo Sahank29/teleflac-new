@@ -1,11 +1,6 @@
 import express from "express";
 import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo, formatBytes } from "./util.js";
-
-const KNOWN_AUDIO_FORMATS = new Set(["flac","aac","wav","mp3","opus","m4a","ogg","wma","aif","aiff"]);
-const managerFormat = (rec) => {
-  const ext = String(formatInfo(rec.fileName, rec.mime).ext || "").toLowerCase();
-  return KNOWN_AUDIO_FORMATS.has(ext) ? ext : "other";
-};
+import { managerFormat } from "./library.js";
  
 /**
  * source must implement:
@@ -14,6 +9,10 @@ const managerFormat = (rec) => {
  *   get(id): Promise<Record|null>
  *   stream(id, start, end): AsyncIterable<Buffer>   (inclusive byte range)
  * Record: { id, title, artist, duration, fileName, mime, size }
+ * The protected manager additionally uses (all backed by SQLite in TelegramSource):
+ *   listChannels(), getRecord(id), listSongs(filters, channels), channelStats(),
+ *   duplicateCandidates(maxGroups), idsByFormat(format), deleteIndexed(ids), reindexRecords(ids),
+ *   addChannel(ref, mode), removeChannel(ref), indexAll(), backupNow?(), databaseInfo?()
  *
  * secret set   -> routes live under /<secret>/...            (private link)
  * secret empty -> routes are open at /manifest.json, /search, /stream/:id   (OPEN_ACCESS=1)
@@ -315,119 +314,35 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
     });
   };
  
-  // Build the manager's paginated library view from the existing in-memory index.
-  // This is deliberately read-only: it never fetches or mutates Telegram media.
-  const channelIndex = () => ({
-    byPeer: new Map((source.listChannels?.() || []).map(channel => [String(channel.peerId), channel]))
+  // The manager's library view is paginated, filtered and sorted inside SQLite (see LibraryStore.listSongs).
+  // It is read-only: it never fetches or mutates Telegram media.
+  const songFilters = (req, page, limit) => ({
+    q: String(req.query.q || ""),
+    format: String(req.query.format || "all"),
+    source: String(req.query.source || ""),
+    minSize: req.query.minSize, maxSize: req.query.maxSize,
+    minDuration: req.query.minDuration, maxDuration: req.query.maxDuration,
+    sort: String(req.query.sort || "title"),
+    page, limit,
   });
-  // Query the already-restored index without allocating and sorting a second full-library array.
-  // A bounded max-heap retains only the best records needed for the requested page.
-  const songRowsFor = (req, page, limit) => {
-    const channels = source.listChannels?.() || [];
-    const byPeer = new Map(channels.map(channel => [String(channel.peerId), channel]));
-    const q = String(req.query.q || "").trim().toLowerCase();
-    const format = String(req.query.format || "all").toLowerCase();
-    const peer = String(req.query.source || "");
-    const minSize = Math.max(0, Number(req.query.minSize) || 0);
-    const maxSize = Math.max(0, Number(req.query.maxSize) || 0);
-    const minDuration = Math.max(0, Number(req.query.minDuration) || 0);
-    const maxDuration = Math.max(0, Number(req.query.maxDuration) || 0);
-    const sort = String(req.query.sort || "title").toLowerCase();
-    const compareText = (a,b) => String(a || "").localeCompare(String(b || ""), undefined, { sensitivity:"base" });
-    const compare = (a,b) => {
-      let result = 0;
-      switch (sort) {
-        case "artist": result = compareText(a.artist,b.artist) || compareText(a.title,b.title); break;
-        case "filename": result = compareText(a.fileName,b.fileName) || compareText(a.title,b.title); break;
-        case "size": result = b.size-a.size; break;
-        case "duration": result = b.duration-a.duration; break;
-        case "newest": result = (b.date-a.date) || (Number(b.msgId)||0)-(Number(a.msgId)||0); break;
-        case "oldest": result = (a.date-b.date) || (Number(a.msgId)||0)-(Number(b.msgId)||0); break;
-        case "title":
-        default: result = compareText(a.title,b.title) || compareText(a.artist,b.artist);
-      }
-      return result || a.order-b.order;
-    };
-    const keep = Math.max(1, (page-1)*limit+limit);
-    const heap = [];
-    let total = 0;
-    const worse = (a,b) => compare(a,b) > 0;
-    const siftDown = (at) => {
-      for (;;) {
-        const left=at*2+1, right=left+1;
-        let worst=at;
-        if(left<heap.length && worse(heap[left],heap[worst])) worst=left;
-        if(right<heap.length && worse(heap[right],heap[worst])) worst=right;
-        if(worst===at) break;
-        [heap[at],heap[worst]]=[heap[worst],heap[at]];
-        at=worst;
-      }
-    };
-    let order=0;
-    for (const rec of source.records?.values?.() || []) {
-      const currentOrder=order++;
-      const ext=managerFormat(rec);
-      if(format!=="all" && ext!==format) continue;
-      if(peer && String(rec.peerId)!==peer) continue;
-      const size=Number(rec.size)||0, duration=Number(rec.duration)||0;
-      if(minSize && size<minSize) continue;
-      if(maxSize && size>maxSize) continue;
-      if(minDuration && duration<minDuration) continue;
-      if(maxDuration && duration>maxDuration) continue;
-      const channel=byPeer.get(String(rec.peerId));
-      const title=rec.title||"Untitled", artist=rec.artist||"", album=rec.album||"", fileName=rec.fileName||"";
-      const sourceName=channel?.title||channel?.ref||String(rec.peerId);
-      if(q && ![title,artist,album,fileName,rec.id,rec.msgId,rec.peerId,sourceName].some(value=>String(value??"").toLowerCase().includes(q))) continue;
-      const candidate={rec,order:currentOrder,id:String(rec.id),title,artist,album,fileName,format:ext,size,duration,source:sourceName,
-        peerId:String(rec.peerId),msgId:rec.msgId||0,date:Number(rec.date)||0};
-      total++;
-      if(heap.length<keep) {
-        heap.push(candidate);
-        let at=heap.length-1;
-        while(at>0) {
-          const parent=Math.floor((at-1)/2);
-          if(!worse(heap[at],heap[parent])) break;
-          [heap[at],heap[parent]]=[heap[parent],heap[at]];
-          at=parent;
-        }
-      } else if(compare(candidate,heap[0])<0) {
-        heap[0]=candidate;
-        siftDown(0);
-      }
-    }
-    heap.sort(compare);
-    const offset=(page-1)*limit;
-    return { rows:heap.slice(offset,offset+limit).map(({order,rec,...row})=>row), total, channels };
+  const channelsWithCounts = () => {
+    const stats = source.channelStats?.() || new Map();
+    return (source.listChannels?.() || []).map(channel => ({
+      ...channel,
+      songs: stats.get(String(channel.peerId))?.songs || 0,
+      bytes: stats.get(String(channel.peerId))?.bytes || 0,
+    }));
   };
 
   if (secret) {
     const guard = (req, res, next) => (safeEqual(req.params.secret, secret) ? next() : notFound(res));
     app.get("/:secret/manage", guard, (_req, res) => res.set("Cache-Control", "no-store").type("html").send(MANAGE_HTML));
     app.get("/:secret/admin/channels", guard, (_req, res) => {
-      const songCounts = new Map();
-      const channelBytes = new Map();
-      for (const track of source.records?.values?.() || []) {
-        const key = String(track.peerId);
-        songCounts.set(key, (songCounts.get(key) || 0) + 1);
-        channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
-      }
-      const channels = source.listChannels().map(channel => ({ ...channel, songs: songCounts.get(String(channel.peerId)) || 0, bytes: channelBytes.get(String(channel.peerId)) || 0 }));
-      res.set("Cache-Control", "no-store").json({ channels, indexed: source.size });
+      res.set("Cache-Control", "no-store").json({ channels: channelsWithCounts(), indexed: source.size });
     });
     app.get("/:secret/admin/stats", guard, (_req, res) => {
       try {
-        const songCounts = new Map();
-        const channelBytes = new Map();
-        for (const track of source.records?.values?.() || []) {
-          const key = String(track.peerId);
-          songCounts.set(key, (songCounts.get(key) || 0) + 1);
-          channelBytes.set(key, (channelBytes.get(key) || 0) + (Number(track.size) || 0));
-        }
-        const channels = source.listChannels().map(channel => ({
-          ...channel,
-          songs: songCounts.get(String(channel.peerId)) || 0,
-          bytes: channelBytes.get(String(channel.peerId)) || 0
-        }));
+        const channels = channelsWithCounts();
         res.set("Cache-Control", "no-store").json({
           indexedSongs: source.size, indexedBytes: source.totalBytes || 0, channels,
           ready: source.ready, telegramConnected: Boolean(source.client?.connected),
@@ -439,7 +354,8 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
           snapshotSaved: Boolean(source.snapshotSaved),
           snapshotRestored: Boolean(source.snapshotRestored),
           snapshotImportBytes: Number(source.snapshotImportBytes) || 0,
-          indexSource: source.snapshotRestored ? "Saved Messages export" : "local cache/current index"
+          indexSource: source.snapshotRestored ? "Saved Messages export" : "local cache/current index",
+          database: source.databaseInfo?.() || null
         });
       } catch (e) {
         log("manager_stats_failed", { error: e.message }, true);
@@ -449,7 +365,8 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
     app.get("/:secret/admin/songs", guard, (req, res) => {
       const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
       const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
-      const { rows, total, channels } = songRowsFor(req, page, limit);
+      const channels = source.listChannels?.() || [];
+      const { rows, total } = source.listSongs?.(songFilters(req, page, limit), channels) || { rows: [], total: 0 };
       const pages = Math.max(1, Math.ceil(total / limit));
       res.set("Cache-Control","no-store").json({
         songs:rows, total, page, pages, limit,
@@ -460,9 +377,9 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
       });
     });
     app.get("/:secret/admin/songs/:id", guard, (req, res) => {
-      const rec = source.records?.get(decodeURIComponent(req.params.id));
+      const rec = source.getRecord?.(decodeURIComponent(req.params.id));
       if (!rec) return res.status(404).json({ error: "Song is not in the current index." });
-      const channel = channelIndex().byPeer.get(String(rec.peerId));
+      const channel = (source.listChannels?.() || []).find(c => String(c.peerId) === String(rec.peerId));
       const info = formatInfo(rec.fileName, rec.mime);
       res.set("Cache-Control","no-store").json({
         id:rec.id,title:rec.title||"Untitled",artist:rec.artist||"",album:rec.album||"",
@@ -474,7 +391,7 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
     });
     app.post("/:secret/admin/songs/:id/test", guard, async (req, res) => {
       const id = decodeURIComponent(req.params.id);
-      const rec = source.records?.get(id);
+      const rec = source.getRecord?.(id);
       if (!rec) return res.status(404).json({ ok:false, error:"Song is not indexed." });
       if (!source.ready) return res.status(503).json({ ok:false, error:"Telegram is not connected." });
       try {
@@ -493,19 +410,8 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
       }
     });
     app.get("/:secret/admin/duplicates", guard, (_req, res) => {
-      const groups = new Map();
-      for (const r of source.records?.values?.() || []) {
-        const title = String(r.title||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
-        const artist = String(r.artist||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
-        if (!title || title === "untitled") continue;
-        const duration = Number(r.duration)||0, size = Number(r.size)||0;
-        const key = [title,artist,duration,size].join("|");
-        const list = groups.get(key)||[];
-        list.push({id:r.id,title:r.title||"",artist:r.artist||"",fileName:r.fileName||"",size,duration,peerId:String(r.peerId),msgId:r.msgId});
-        groups.set(key,list);
-      }
-      const duplicates = [...groups.values()].filter(g=>g.length>1).map(songs=>({confidence:"metadata + duration + exact size",songs}));
-      res.set("Cache-Control","no-store").json({groups:duplicates.slice(0,500),totalGroups:duplicates.length,totalEntries:duplicates.reduce((n,g)=>n+g.songs.length,0),note:"Candidates only. No entries are removed automatically."});
+      const { groups, totalGroups, totalEntries } = source.duplicateCandidates?.(500) || { groups: [], totalGroups: 0, totalEntries: 0 };
+      res.set("Cache-Control","no-store").json({groups:groups.map(songs=>({confidence:"metadata + duration + exact size",songs})),totalGroups,totalEntries,note:"Candidates only. No entries are removed automatically."});
     });
     app.delete("/:secret/admin/songs", guard, async (req, res) => {
       try {
@@ -513,7 +419,7 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
         const format = String(req.body?.format || "").toLowerCase();
         let targets = ids.map(String);
         if (!targets.length && format) {
-          targets = [...(source.records?.values?.() || [])].filter(r => managerFormat(r) === format).map(r=>r.id);
+          targets = source.idsByFormat?.(format) || [];
         }
         if (!targets.length) return res.status(400).json({error:"Select songs or choose a format to delete."});
         if (!format && targets.length > 5000) return res.status(400).json({error:"Select at most 5,000 individual entries per operation, or use a format filter for a format-wide deletion."});
@@ -540,6 +446,11 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
       const queued = Boolean(source.indexing);
       source.indexAll().catch((e) => log("manual_scan_failed", { error: e.message }, true));
       res.status(202).json({ started: !queued, queued, message: queued ? "Another scan is running; an incremental scan was queued." : "Incremental scan started." });
+    });
+    app.post("/:secret/admin/backup", guard, async (_req, res) => {
+      if (!source.backupNow) return res.status(501).json({ error: "Backups are not available for this source." });
+      try { res.set("Cache-Control","no-store").json(await source.backupNow()); }
+      catch (e) { res.status(500).json({ error: "Backup failed: " + e.message }); }
     });
     app.delete("/:secret/admin/channels/:peerId", guard, async (req, res) => {
       try {

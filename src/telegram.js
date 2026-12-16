@@ -12,15 +12,35 @@ import { LibraryStore } from "./db.js";
 import { BoundedCache } from "./cache.js";
 import { BackupManager, startHeartbeat } from "./backup.js";
 import { LEGACY_FILE, migrateLegacyJson, archiveLegacyFile, exportLegacyJson } from "./migrate.js";
+import { parseFlacHeader, FLAC_HEADER_BYTES } from "./flac.js";
 
 export { songKey } from "./library.js";
 
-const REQ = 256 * 1024; // multiple of 4096 and a divisor of 1 MiB, as upload.getFile requires
+const MIB = 1024 * 1024;
+const FIRST_CHUNK = 256 * 1024; // small first request: playback/seek starts sooner
+
+/**
+ * Byte ranges to request from Telegram for [start, end]. upload.getFile requires a limit that divides
+ * 1 MiB and a request that never crosses a 1 MiB boundary; using offsets that are multiples of the limit
+ * guarantees both. The first request is 256 KiB, then 256 KiB steps until 1 MiB-aligned, then 1 MiB.
+ */
+export function* chunkPlan(start, end) {
+  let off = start - (start % FIRST_CHUNK);
+  let first = true;
+  while (off <= end) {
+    const limit = !first && off % MIB === 0 ? MIB : FIRST_CHUNK;
+    yield { offset: off, limit };
+    off += limit;
+    first = false;
+  }
+}
 const MIMES = new Map(); // intern repeated mime strings
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 const CHANNELS_TAG = "teleflac-channels-v1"; // persistent channel configuration in Saved Messages
 const INDEX_BATCH = 500; // records per SQLite transaction while scanning
+/** Seconds Telegram asks us to wait (FLOOD_WAIT_X), or 0. */
+const floodSeconds = (e) => Number(e?.seconds) || Number(/FLOOD_WAIT_(\d+)/.exec(e?.errorMessage || e?.message || "")?.[1]) || 0;
 
 const EVENT_LABELS = {
   unhandled_rejection: "Unhandled Error",
@@ -162,6 +182,7 @@ export class TelegramSource {
     dbPath = "", busyTimeoutMs = 5000, cacheMaxEntries = 500, messageCacheTtlMs = 600_000, searchCacheTtlMs = 300_000,
     snapshotUpload = true, snapshotRestore = true, snapshotKeep = 2,
     backupDir = "", backupRetention = 7, backupIntervalHours = 24, client = null,
+    streamPrefetch = 2, snapshotMinIntervalMs = 0, flacMetadata = true, metadataPerMinute = 30,
   } = {}) {
     // dataDir holds the SQLite database. With no persistent disk (Render free) it defaults to a temp folder,
     // and the index is also saved to / restored from Telegram Saved Messages.
@@ -171,6 +192,9 @@ export class TelegramSource {
       apiId, apiHash, session, channels: [...channels], indexLimit, refreshMinutes, dataDir, dbPath,
       snapshotUpload, snapshotRestore, snapshotKeep: Math.max(1, Number(snapshotKeep) || 1),
       backupDir: backupDir || path.join(path.dirname(dbPath), "backups"), backupRetention, backupIntervalHours,
+      streamPrefetch: Math.max(0, Math.trunc(Number(streamPrefetch) || 0)),
+      snapshotMinIntervalMs: Math.max(0, Number(snapshotMinIntervalMs) || 0),
+      flacMetadata: Boolean(flacMetadata), metadataPerMinute: Math.max(1, Number(metadataPerMinute) || 30),
     };
     this.initialScanModes = new Map(); // peerId -> "all" | "popular"; removed after the first successful scan
     this.indexing = false;
@@ -266,6 +290,7 @@ export class TelegramSource {
       lastBackup: this.backups.last,
       backupRetention: this.backups.retention,
       backupIntervalHours: this.backups.intervalHours,
+      flacHeadersPending: this.cfg.flacMetadata ? this.store.countPendingHeaderMetadata() : null,
     };
   }
 
@@ -756,12 +781,30 @@ export class TelegramSource {
     }
   }
 
-  /** Upload a snapshot only when the index changed since the last one; never throws. */
+  /**
+   * Upload a snapshot only when the index changed since the last one, and at most once per
+   * SNAPSHOT_MIN_INTERVAL_HOURS (local backups cover restores in between). A deferred change is uploaded
+   * by the first scan after the interval. Never throws.
+   */
   async uploadSnapshotSafely({ force = false } = {}) {
     if (!this.cfg.snapshotUpload) return false;
     if (!force && this.snapshotSaved && this.snapshotVersion === this.store.version) return false;
-    try { return await this.uploadSnapshot(); }
-    catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); return false; }
+    if (!force && this.cfg.snapshotMinIntervalMs > 0) {
+      const last = Number(this.store.getMeta("last_snapshot_upload_at")) || 0;
+      const due = last + this.cfg.snapshotMinIntervalMs;
+      if (Date.now() < due) {
+        if (this.snapshotDeferredUntil !== due) {
+          this.snapshotDeferredUntil = due;
+          logEvent("snapshot_upload_deferred", { nextAfter: new Date(due).toISOString() });
+        }
+        return false;
+      }
+    }
+    try {
+      const ok = await this.uploadSnapshot();
+      if (ok) this.store.setMeta("last_snapshot_upload_at", Date.now());
+      return ok;
+    } catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); return false; }
   }
 
   /**
@@ -914,6 +957,7 @@ export class TelegramSource {
       await this.uploadSnapshotSafely();
       logEvent("index_completed", { added, removed: 0, checked: checkedTotal, songs: this.size, totalBytes: this.totalBytes, durationMs: Date.now() - startedAt });
       this.scanProgress = { ...this.scanProgress, active: false, percent: 100, message: "Incremental audio index complete" };
+      this.enrichHeaderMetadata(); // background; reads FLAC headers of newly indexed songs
     } catch (e) {
       if (this.stopping) return;
       if (currentPeer && this.store.open) {
@@ -1006,53 +1050,149 @@ export class TelegramSource {
     return utils.getFileInfo(msg.media);
   }
 
-  /** Inclusive byte range [start, end] of the original file, no transcoding and nothing stored locally. */
+  /**
+   * Read the first 64 KiB of each FLAC once (a single Telegram request) to fill sample rate, bit depth and
+   * album, which Telegram's metadata lacks. Runs in the background, rate-limited by METADATA_RATE_PER_MINUTE.
+   * Only the parsed values are stored. Files that fail stay pending and are retried after the next scan.
+   */
+  enrichHeaderMetadata() {
+    if (!this.cfg.flacMetadata || this.stopping) return Promise.resolve();
+    if (!this.enriching) {
+      this.enriching = this._enrichHeaderMetadata()
+        .catch((e) => { if (!this.stopping) logEvent("flac_metadata_failed", { error: e.message }, true); })
+        .finally(() => { this.enriching = null; });
+    }
+    return this.enriching;
+  }
+
+  _sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async _enrichHeaderMetadata() {
+    const pending = this.store.countPendingHeaderMetadata();
+    if (!pending) return;
+    logEvent("flac_metadata_started", { pending, perMinute: this.cfg.metadataPerMinute });
+    const gap = 60_000 / this.cfg.metadataPerMinute;
+    let after = 0, checked = 0, updated = 0, failures = 0;
+    while (!this.stopping) {
+      const { recs, lastRid } = this.store.pendingHeaderMetadata(50, after);
+      if (!recs.length) break;
+      after = lastRid;
+      const byPeer = new Map();
+      for (const r of recs) byPeer.set(String(r.peerId), [...(byPeer.get(String(r.peerId)) || []), r]);
+      for (const [peerId, list] of byPeer) {
+        const entity = this.peers.get(peerId);
+        if (!entity || this.stopping) continue;
+        let messages;
+        for (;;) {
+          try { messages = await this.client.getMessages(entity, { ids: list.map((r) => Number(r.msgId)) }); break; }
+          catch (e) {
+            const wait = floodSeconds(e);
+            if (!wait) throw e;
+            logEvent("telegram_flood_wait", { seconds: wait, task: "FLAC header metadata" });
+            await this._sleep(wait * 1000);
+            if (this.stopping) return;
+          }
+        }
+        for (let i = 0; i < list.length && !this.stopping; i++) {
+          const rec = list[i];
+          const msg = messages?.[i];
+          if (!msg?.media) { this.store.setHeaderMetadata(rec.id, null); checked++; continue; } // message gone
+          try {
+            const info = this.fileInfo(msg);
+            const ctx = { sender: await this.client.getSender(info.dcId) };
+            const bytes = await this.fetchChunk(rec, info, ctx, { offset: 0, limit: FLAC_HEADER_BYTES });
+            const header = parseFlacHeader(Buffer.from(bytes || []));
+            if (this.stopping) return;
+            this.store.setHeaderMetadata(rec.id, header);
+            checked++;
+            if (header) updated++;
+            failures = 0;
+            if (checked % 100 === 0) logEvent("flac_metadata_progress", { checked, updated, remaining: this.store.countPendingHeaderMetadata() });
+          } catch (e) {
+            const wait = floodSeconds(e);
+            if (wait) {
+              logEvent("telegram_flood_wait", { seconds: wait, task: "FLAC header metadata" });
+              await this._sleep(wait * 1000);
+              i--; // retry this file
+              continue;
+            }
+            if (++failures >= 5) {
+              logEvent("flac_metadata_paused", { reason: "5 files in a row failed; retrying after the next scan", error: e.message }, true);
+              return;
+            }
+          }
+          await this._sleep(gap);
+        }
+      }
+    }
+    if (!this.stopping) logEvent("flac_metadata_completed", { checked, updated, remaining: this.store.countPendingHeaderMetadata() });
+  }
+
+  /** One Telegram file chunk, with DC migration and retries. ctx.sender is shared by a stream's requests. */
+  async fetchChunk(rec, info, ctx, { offset, limit }) {
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await this.client.invokeWithSender(
+          new Api.upload.GetFile({ location: info.location, offset: bigInt(offset), limit }), ctx.sender);
+        return res.bytes;
+      } catch (e) {
+        lastError = e;
+        if (e.newDc) {
+          logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
+          try { ctx.sender = await this.client.getSender(e.newDc); } catch (senderError) { lastError = senderError; }
+        } else if (attempt < 3) {
+          logEvent("telegram_file_chunk_retry", { title: rec.title, offset, attempt, error: e.message });
+          await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+          try {
+            if (!this.client.connected) await this.client.connect();
+            ctx.sender = await this.client.getSender(info.dcId);
+          } catch (reconnectError) {
+            lastError = reconnectError;
+          }
+        }
+      }
+    }
+    logEvent("telegram_file_chunk_failed", { title: rec.title, offset, error: lastError.message }, true);
+    this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
+    throw lastError;
+  }
+
+  /**
+   * Inclusive byte range [start, end] of the original file, no transcoding and nothing stored locally.
+   * Up to STREAM_PREFETCH requests are fetched ahead while the current chunk is sent, so throughput is
+   * not limited to one Telegram round trip per chunk. Memory per stream is bounded by (1 + prefetch) MiB.
+   */
   async *stream(id, start, end) {
     const rec = this.getRecord(id);
     if (!rec) return;
     const msg = await this.message(rec);
     const info = this.fileInfo(msg);
-    let sender = await this.client.getSender(info.dcId);
-    let off = start - (start % REQ);
-    while (off <= end) {
-      let res;
-      let lastError;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          res = await this.client.invokeWithSender(
-            new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
-          lastError = null;
-          break;
-        } catch (e) {
-          lastError = e;
-          if (e.newDc) {
-            logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
-            try { sender = await this.client.getSender(e.newDc); }
-            catch (senderError) { lastError = senderError; }
-          } else if (attempt < 3) {
-            logEvent("telegram_file_chunk_retry", { title: rec.title, offset: off, attempt, error: e.message });
-            await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
-            try {
-              if (!this.client.connected) await this.client.connect();
-              sender = await this.client.getSender(info.dcId);
-            } catch (reconnectError) {
-              lastError = reconnectError;
-            }
-          }
-        }
-      }
-      if (lastError) {
-        logEvent("telegram_file_chunk_failed", { title: rec.title, offset: off, error: lastError.message }, true);
-        this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
-        throw lastError;
-      }
-      const buf = res.bytes;
+    const ctx = { sender: await this.client.getSender(info.dcId) };
+    const last = rec.size > 0 ? Math.min(end, rec.size - 1) : end;
+    const plan = chunkPlan(start, last);
+    const depth = 1 + Math.max(0, this.cfg.streamPrefetch);
+    const inflight = [];
+    const launch = () => {
+      const next = plan.next();
+      if (next.done) return false;
+      const promise = this.fetchChunk(rec, info, ctx, next.value);
+      promise.catch(() => {}); // handled when awaited; avoids unhandled rejections if the client leaves early
+      inflight.push({ ...next.value, promise });
+      return true;
+    };
+    while (inflight.length < depth && launch());
+    while (inflight.length) {
+      const { offset, limit, promise } = inflight.shift();
+      const buf = await promise;
       if (!buf?.length) return;
-      const from = Math.max(start - off, 0);
-      const to = Math.min(end - off + 1, buf.length);
+      launch(); // keep the pipeline full while this chunk is written to the client
+      const from = Math.max(start - offset, 0);
+      const to = Math.min(end - offset + 1, buf.length);
       if (to > from) yield buf.subarray(from, to);
-      if (buf.length < REQ) return;
-      off += REQ;
+      if (buf.length < limit) return;
     }
   }
 }

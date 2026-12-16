@@ -10,7 +10,7 @@ import {
   KNOWN_AUDIO_FORMATS, managerFormat,
 } from "./library.js";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -50,8 +50,9 @@ CREATE TABLE IF NOT EXISTS tracks (
   duration          INTEGER NOT NULL DEFAULT 0,
   format            TEXT NOT NULL DEFAULT 'audio',  -- file extension as detected by formatInfo()
   lossless          INTEGER NOT NULL DEFAULT 0,
-  sample_rate       INTEGER,                       -- not present in Telegram metadata; reserved
-  bit_depth         INTEGER,                       -- not present in Telegram metadata; reserved
+  sample_rate       INTEGER,                       -- Telegram metadata has neither of these,
+  bit_depth         INTEGER,                       --   (both read from the FLAC header in the background)
+  meta_checked_at   INTEGER,                       -- when the file header was read (NULL = not yet)
   views             INTEGER,
   likes             INTEGER,
   hay               TEXT NOT NULL DEFAULT '',      -- normalized search text
@@ -111,6 +112,7 @@ const COLUMNS = [
   "id", "peer_id", "msg_id", "media_id", "media_access_hash", "media_dc_id", "date", "title", "artist", "album",
   "file_name", "mime", "size", "duration", "format", "lossless", "sample_rate", "bit_depth", "views", "likes",
   "hay", "title_norm", "title_sort", "artist_sort", "file_sort", "manage_text", "song_key", "dup_key", "indexed_at",
+  "meta_checked_at",
 ];
 
 const intOrNull = (v) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) ? null : Math.trunc(Number(v)));
@@ -153,6 +155,7 @@ export function toRow(r) {
     song_key: songKey(rec),
     dup_key: dupKey(rec),
     indexed_at: Math.floor(Date.now() / 1000),
+    meta_checked_at: intOrNull(r.metaCheckedAt),
   };
 }
 
@@ -180,6 +183,7 @@ export function fromRow(row) {
   if (row.media_dc_id != null) rec.mediaDcId = row.media_dc_id;
   if (row.sample_rate != null) rec.sampleRate = row.sample_rate;
   if (row.bit_depth != null) rec.bitDepth = row.bit_depth;
+  if (row.meta_checked_at != null) rec.metaCheckedAt = row.meta_checked_at;
   return rec;
 }
 
@@ -222,7 +226,13 @@ export class LibraryStore {
   migrateSchema() {
     const current = this.db.pragma("user_version", { simple: true });
     if (current > SCHEMA_VERSION) throw new Error(`Database schema ${current} is newer than this TeleFLAC build (${SCHEMA_VERSION}). Update the application.`);
+    if (current === 1) {
+      // v2: header metadata marker. ADD COLUMN is instant; existing rows start as "not yet checked".
+      const cols = this.db.prepare("PRAGMA table_info(tracks)").all().map((c) => c.name);
+      if (!cols.includes("meta_checked_at")) this.db.exec("ALTER TABLE tracks ADD COLUMN meta_checked_at INTEGER");
+    }
     this.db.exec(SCHEMA);
+    this.db.exec("CREATE INDEX IF NOT EXISTS tracks_meta_pending ON tracks(rid) WHERE format = 'flac' AND meta_checked_at IS NULL");
     this.db.exec(`INSERT INTO peer_totals(peer_id, songs, bytes)
       SELECT peer_id, COUNT(*), COALESCE(SUM(size), 0) FROM tracks
       WHERE NOT EXISTS (SELECT 1 FROM peer_totals) GROUP BY peer_id`); // first open of an older file
@@ -329,6 +339,14 @@ export class LibraryStore {
   _add(rec, replace) {
     const oldRow = this.q.get.get(String(rec.id));
     if (oldRow && !replace) return false;
+    if (oldRow) {
+      // A re-index of the same message keeps what was read from the file header.
+      rec = { ...rec };
+      if (rec.album == null && oldRow.album != null) rec.album = oldRow.album;
+      if (rec.sampleRate == null && oldRow.sample_rate != null) rec.sampleRate = oldRow.sample_rate;
+      if (rec.bitDepth == null && oldRow.bit_depth != null) rec.bitDepth = oldRow.bit_depth;
+      if (rec.metaCheckedAt == null && oldRow.meta_checked_at != null) rec.metaCheckedAt = oldRow.meta_checked_at;
+    }
     const row = toRow(rec);
     if (oldRow && CONTENT_FIELDS.every((k) => (oldRow[k] ?? null) === (row[k] ?? null))) return false; // unchanged: no write
     const copies = this.copiesOf(rec).filter((c) => c.id !== rec.id);
@@ -559,6 +577,40 @@ export class LibraryStore {
   pageAfter(afterRid, limit = 1000) {
     const rows = this.q.page.all(afterRid, limit);
     return { rows: rows.map(fromRow), lastRid: rows.length ? rows[rows.length - 1].rid : afterRid };
+  }
+
+  // ---- file header metadata ---------------------------------------------------------------------
+
+  /** Visible FLAC records whose header has not been read yet, oldest first. */
+  pendingHeaderMetadata(limit = 50, afterRid = 0) {
+    const peers = this._peerParam();
+    const rows = this.db.prepare(`SELECT * FROM tracks WHERE format = 'flac' AND meta_checked_at IS NULL AND rid > @afterRid
+      ${peers !== null ? "AND peer_id IN (SELECT value FROM json_each(@peers))" : ""} ORDER BY rid LIMIT @limit`)
+      .all({ limit, afterRid, ...(peers !== null ? { peers } : {}) });
+    return { recs: rows.map(fromRow), lastRid: rows.length ? rows[rows.length - 1].rid : afterRid };
+  }
+
+  countPendingHeaderMetadata() {
+    return this.db.prepare("SELECT COUNT(*) AS n FROM tracks WHERE format = 'flac' AND meta_checked_at IS NULL").get().n;
+  }
+
+  /** Store what was read from a file header (null info = checked, nothing usable). Keeps an existing album. */
+  setHeaderMetadata(id, info) {
+    const old = this.get(id);
+    if (!old) return false;
+    const album = old.album || info?.album || null;
+    const rec = { ...old, album };
+    const changes = this.db.prepare(`UPDATE tracks SET sample_rate = @sampleRate, bit_depth = @bitDepth, album = @album,
+        manage_text = @manageText, meta_checked_at = @checked WHERE id = @id`).run({
+      id: String(id),
+      sampleRate: intOrNull(info?.sampleRate),
+      bitDepth: intOrNull(info?.bitDepth),
+      album,
+      manageText: manageText(rec),
+      checked: Math.floor(Date.now() / 1000),
+    }).changes;
+    if (changes) this.touch();
+    return changes > 0;
   }
 
   // ---- channels / checkpoints -------------------------------------------------------------------

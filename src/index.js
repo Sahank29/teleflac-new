@@ -66,6 +66,12 @@ try {
     backupDir: env("BACKUP_DIR") || "", // default: <database folder>/backups
     backupIntervalHours: num("BACKUP_INTERVAL_HOURS", 24), // 0 disables scheduled backups
     backupRetention: num("BACKUP_RETENTION", 7, { min: 1 }),
+    // With a persistent DATA_DIR, local backups cover restores, so Saved Messages snapshots are throttled.
+    // Without one (e.g. Render free), the snapshot is the only copy: upload after every change as before.
+    snapshotMinIntervalMs: num("SNAPSHOT_MIN_INTERVAL_HOURS", env("DATA_DIR") ? 6 : 0) * 3_600_000,
+    streamPrefetch: num("STREAM_PREFETCH", 2),
+    flacMetadata: bool("FLAC_METADATA", true),
+    metadataPerMinute: num("METADATA_RATE_PER_MINUTE", 60, { min: 1 }),
   });
 } catch (e) {
   configError(`Could not open the SQLite database: ${e.message}. Check that DATA_DIR/DB_PATH exists and is writable by the container user.`);

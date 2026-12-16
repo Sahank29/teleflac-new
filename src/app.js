@@ -1,6 +1,7 @@
 import express from "express";
 import { mediaAllowed, parseRange, safeEqual, signedQuery, formatInfo, formatBytes } from "./util.js";
 import { managerFormat } from "./library.js";
+import { qualityLabel } from "./flac.js";
  
 /**
  * source must implement:
@@ -302,15 +303,18 @@ button:disabled{opacity:.45;cursor:wait;box-shadow:none}
     const f = formatInfo(rec.fileName, rec.mime);
     const bitrate = rec.duration ? Math.round((rec.size * 8) / rec.duration) : undefined;
     const url = `${base(req)}/media/${encodeURIComponent(rec.id)}?${signedQuery(mediaSecret, rec.id)}`;
+    const depthRate = qualityLabel(rec); // "24-bit / 96 kHz" once the FLAC header has been read
     res.set("Cache-Control", "no-store").json({
       url,
       format: f.ext,
-      quality: `${f.ext.toUpperCase()}${bitrate ? ` · ${Math.round(bitrate / 1000)} kbps` : ""}`,
+      quality: [f.ext.toUpperCase(), depthRate, bitrate ? `${Math.round(bitrate / 1000)} kbps` : ""].filter(Boolean).join(" · "),
       codec: f.codec,
       container: f.container,
       manifest: "none",
       encrypted: false,
       bitrate,
+      sampleRate: rec.sampleRate || undefined,
+      bitDepth: rec.bitDepth || undefined,
     });
   };
  

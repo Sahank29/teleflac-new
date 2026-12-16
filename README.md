@@ -24,7 +24,8 @@ Audio files are never downloaded or stored locally: Telegram remains the only co
 - Add and manage channels through a protected web manager.
 - Restore the configured channel list after a restart (saved in Telegram Saved Messages).
 - Fall back to Telegram's own search while indexing is incomplete.
-- Stream original audio and forward HTTP Range requests for seeking and partial playback.
+- Stream original audio and forward HTTP Range requests for seeking and partial playback. Telegram chunks are fetched ahead in 1 MiB pieces, so hi-res FLACs start and seek quickly.
+- Read each FLAC's header once in the background for sample rate, bit depth and album, and report e.g. "FLAC · 24-bit / 96 kHz" to BitChord.
 - Rebuild a track from its ID after a restart, so old links keep working.
 - Scheduled, verified SQLite backups with rotation, and an off-site index snapshot in Saved Messages.
 - Production Docker Compose deployment for amd64 and arm64 (e.g. Oracle Cloud Ampere A1).
@@ -45,6 +46,8 @@ BitChord ──HTTP──▶ Express app (src/app.js)
 ```
 
 - **SQLite is the source of truth** for the index. Search, the manager's library view, per-channel counts, duplicate candidates and deletions are all SQL queries. Nothing loads the whole library into JavaScript.
+- **Streaming is pipelined.** The first Telegram request is 256 KiB (fast start/seek), then requests grow to 1 MiB and up to `STREAM_PREFETCH` (default 2) are fetched while the current one is sent. RAM per active stream is at most (1 + `STREAM_PREFETCH`) MiB. Request sizes always follow Telegram's `upload.getFile` rules.
+- **FLAC header metadata.** After each scan, a background job reads the first 64 KiB of every FLAC once (one Telegram request, `METADATA_RATE_PER_MINUTE`, default 60/min) and stores sample rate, bit depth and album. Nothing else is downloaded or kept. The stream response then includes `sampleRate`, `bitDepth` and a quality label such as `FLAC · 24-bit / 96 kHz · 2910 kbps`. Telegram `FLOOD_WAIT` is honoured, and files that fail are retried after the next scan.
 - **Memory stays bounded.** The only in-memory caches are Telegram message objects (file references expire, so they are refetched before streaming) and Telegram search fallbacks. Both are LRU caches with an entry limit and a TTL (`CACHE_MAX_ENTRIES`, `MESSAGE_CACHE_TTL_SECONDS`, `SEARCH_CACHE_TTL_SECONDS`).
 - **Writes are batched in transactions.** Scans write 500 records per transaction, and the channel checkpoint is saved only after the whole channel pass succeeds, so an interrupted scan is simply repeated. One SQLite connection (WAL mode) serializes writes, which makes concurrent requests safe. Large operations (migration, snapshot export) run in small batches and yield to the event loop between them.
 - **Search behaves exactly as before**: a song matches when all query words appear in its normalized title/artist/filename text, or at least 60% of them do. Ranking and ties are unchanged. An FTS5 trigram index narrows the candidates, and the scoring runs in SQL.
@@ -54,7 +57,7 @@ BitChord ──HTTP──▶ Express app (src/app.js)
 
 | Table | Purpose | Key columns |
 | --- | --- | --- |
-| `tracks` | One row per indexed audio post | `rid` (internal id), `id` (`<peerId>_<msgId>`, the public track id), `peer_id`, `msg_id`, `media_id`/`media_access_hash`/`media_dc_id` (Telegram document reference), `title`, `artist`, `album`, `file_name`, `mime`, `size`, `duration`, `format`, `lossless`, `sample_rate`/`bit_depth` (reserved: Telegram metadata does not include them), `views`/`likes`, `hay` (normalized search text), `song_key` (duplicate rule), `dup_key` (manager duplicate finder), `indexed_at` |
+| `tracks` | One row per indexed audio post | `rid` (internal id), `id` (`<peerId>_<msgId>`, the public track id), `peer_id`, `msg_id`, `media_id`/`media_access_hash`/`media_dc_id` (Telegram document reference), `title`, `artist`, `album`, `file_name`, `mime`, `size`, `duration`, `format`, `lossless`, `sample_rate`/`bit_depth` (read from the FLAC header in the background), `meta_checked_at` (when the header was read), `views`/`likes`, `hay` (normalized search text), `song_key` (duplicate rule), `dup_key` (manager duplicate finder), `indexed_at` |
 | `tracks_fts` | FTS5 trigram index over `hay`, kept in sync by triggers | — |
 | `channels` | Per-source indexing state | `peer_id`, `ref`, `title`, `username`, `last_message_id` (incremental checkpoint), `initial_scan_mode`, `status` (`idle`/`scanning`/`failed`), `last_error`, `last_scan_started_at`, `last_success_at` |
 | `peer_totals` | Song count and bytes per channel, kept current by triggers (so `/health` and the manifest never scan) | `peer_id`, `songs`, `bytes` |
@@ -171,7 +174,7 @@ Deployment layout:
 
 6. Make the port reachable from your phone:
    - **OCI:** add an ingress rule for TCP 8787 (or your `HTTP_PORT`) to the subnet's security list. OCI's Ubuntu images also ship host firewall rules that reject new ports, so allow the port there too (for example with `iptables` plus `netfilter-persistent save`).
-   - **Behind a reverse proxy** (recommended for HTTPS): set `HTTP_BIND=127.0.0.1` in `.env`, point Caddy/nginx at `127.0.0.1:8787`, and set `PUBLIC_URL=https://your-domain`.
+   - **Recommended:** serve it over HTTPS instead; see [HTTPS with Caddy](#https-with-caddy-recommended).
 
 7. Add `http(s)://YOUR-HOST:PORT/YOUR-ADDON-SECRET/manifest.json` to BitChord (see [Add the service to BitChord](#5-add-the-service-to-bitchord)).
 
@@ -182,6 +185,41 @@ What Compose configures:
 - Graceful shutdown: on `docker compose stop`/`down`, TeleFLAC stops accepting requests, gives open streams 5 seconds, then disconnects Telegram, checkpoints the WAL and closes SQLite. `stop_grace_period` is 30 seconds.
 - Only the HTTP port is published. The container runs as a non-root user with a read-only root filesystem, `/tmp` as tmpfs, all capabilities dropped and `no-new-privileges`. Memory is capped by `TELEFLAC_MEMORY_LIMIT` (default `1g`).
 - Credentials come only from `.env`; nothing secret is in the image or the compose file.
+
+### HTTPS with Caddy (recommended)
+
+Without HTTPS, your `ADDON_SECRET` travels in plain text in every BitChord request, and anyone who sees it can stream through your Telegram account. [Caddy](https://caddyserver.com/) on the host adds HTTPS with automatic Let's Encrypt certificates.
+
+1. Point a domain (or a free dynamic-DNS name) at the server's public IP with an `A` record.
+2. Open TCP 80 and 443 in the OCI security list and the host firewall. Port 80 is needed for certificate issuance and renewal. You can close the public 8787 rule afterwards.
+3. Install Caddy ([caddyserver.com/docs/install](https://caddyserver.com/docs/install)), then put this in `/etc/caddy/Caddyfile`:
+
+   ```
+   music.example.com {
+       reverse_proxy 127.0.0.1:8787 {
+           flush_interval -1
+       }
+   }
+   ```
+
+   `flush_interval -1` passes audio bytes through as they arrive. Range requests and seeking work unchanged.
+
+4. In `.env`, set:
+
+   ```
+   HTTP_BIND=127.0.0.1
+   PUBLIC_URL=https://music.example.com
+   ```
+
+5. Apply and check:
+
+   ```bash
+   docker compose up -d            # recreates the container with the new port binding
+   sudo systemctl reload caddy
+   curl -s https://music.example.com/health
+   ```
+
+6. In BitChord, replace the add-on URL with `https://music.example.com/YOUR-ADDON-SECRET/manifest.json`.
 
 ### Updating the application
 
@@ -225,6 +263,10 @@ All settings are environment variables (`.env` for Docker Compose). Existing nam
 | `SNAPSHOT_UPLOAD` (`TG_SNAPSHOT_UPLOAD`) | `1` | Upload a compressed index snapshot to Saved Messages when the index changed |
 | `SNAPSHOT_RESTORE` | `1` | Restore the newest snapshot automatically when the database is empty |
 | `SNAPSHOT_KEEP` | `2` | Snapshots kept in Saved Messages |
+| `SNAPSHOT_MIN_INTERVAL_HOURS` | `6` with `DATA_DIR`, else `0` | Upload a snapshot at most once per N hours; `0` = after every change |
+| `STREAM_PREFETCH` | `2` | Telegram chunks fetched ahead per stream (each up to 1 MiB of RAM) |
+| `FLAC_METADATA` | `1` | Read FLAC headers in the background for sample rate, bit depth and album |
+| `METADATA_RATE_PER_MINUTE` | `60` | FLAC headers read per minute (one small Telegram request each) |
 | `LOG_DIR` | unset | Also write logs to `LOG_DIR/teleflac.log` (Compose: `/logs`) |
 | `LOG_MAX_MB` / `LOG_MAX_FILES` | `10` / `5` | Log rotation size and number of files |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `25` | Hard limit for graceful shutdown |
@@ -240,7 +282,7 @@ Compatibility aliases: `URL_SECRET` = `ADDON_SECRET`, `TELEGRAM_API_ID` = `TG_AP
 - The checkpoint advances only after a channel's pass completes. If the scan fails, the service restarts, or the channel is removed mid-scan, nothing is checkpointed and the next scan repeats safely. Duplicates are resolved by the duplicate rule.
 - **Search fallback:** if the local index has no match (for example, the first scan is still running), Telegram's own search is used, and the results are added to the index.
 - **Persistence:** the index lives in SQLite, so a restart resumes from the checkpoints instead of rescanning. Records of a channel that is no longer configured (for example, removed from `TG_CHANNELS`) are hidden from search but kept, so re-adding the channel continues from its checkpoint. Removing a channel in the manager deletes its records and checkpoint.
-- **Saved Messages snapshot:** after the index changes, a gzipped snapshot (caption `teleflac-index-v1`) is uploaded to your Saved Messages, and the newest `SNAPSHOT_KEEP` are kept. It uses the same JSON format as earlier versions, so old and new versions can restore each other's snapshots. When the database is empty (new server, Render without a disk), the newest snapshot is imported automatically.
+- **Saved Messages snapshot:** after the index changes, a gzipped snapshot (caption `teleflac-index-v1`) is uploaded to your Saved Messages, at most once per `SNAPSHOT_MIN_INTERVAL_HOURS`. With a persistent `DATA_DIR` that's every 6 hours, since local backups cover restores in between; without one (Render free) it's after every change. The newest `SNAPSHOT_KEEP` are kept. It uses the same JSON format as earlier versions, so old and new versions can restore each other's snapshots. When the database is empty (new server, Render without a disk), the newest snapshot is imported automatically.
 
 ## Persistent storage
 
@@ -444,7 +486,7 @@ docker run --rm -p 8787:8787 -v "$PWD/data:/data" -e DATA_DIR=/data --env-file .
 ## Known limitations
 
 - The server-side add-on does not include every feature of the on-device Telegram music patch. Features requiring phone-side integration or TDLib, such as cue-sheet splitting, ZIP albums, fake-lossless detection, in-app settings, Keystore storage and cover art, are not ported.
-- Telegram's audio metadata has no album, sample rate or bit depth. The `album`, `sample_rate` and `bit_depth` columns exist but stay empty unless a future version reads them.
+- Telegram's audio metadata has no album, sample rate or bit depth, so these are read from FLAC headers in the background. They appear gradually after the first scan (about 3,600 files per hour by default). MP3/M4A files are not read, and their columns stay empty.
 - The add-on does not set BitChord's `bitchordAuth` value, so BitChord may show an **Outdated addon** notice. The private secret URL is the service's access protection.
 - Test the Telegram layer with your own account after deployment. Use `/health` and the logs to verify the connection and playback.
 

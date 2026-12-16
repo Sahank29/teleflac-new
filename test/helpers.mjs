@@ -101,8 +101,21 @@ export class FakeTelegram {
   async getSender() { return {}; }
   async invokeWithSender(req) {
     this.fileRequests = (this.fileRequests || 0) + 1;
-    const data = this.files.get(req.location);
     const offset = Number(req.offset.toString());
-    return { bytes: data.subarray(offset, offset + req.limit) };
+    const MIB = 1024 * 1024;
+    (this.requestLog ||= []).push({ offset, limit: req.limit });
+    // The real upload.getFile rules: Telegram answers LIMIT_INVALID / OFFSET_INVALID otherwise.
+    if (req.limit % 4096 || MIB % req.limit) throw new Error("LIMIT_INVALID");
+    if (offset % 4096 || Math.floor(offset / MIB) !== Math.floor((offset + req.limit - 1) / MIB)) throw new Error("OFFSET_INVALID");
+    if (this.failAtOffset === offset) throw new Error("FILE_REFERENCE_EXPIRED");
+    this.inflight = (this.inflight || 0) + 1;
+    this.maxInflight = Math.max(this.maxInflight || 0, this.inflight);
+    try {
+      if (this.chunkDelayMs) await new Promise((r) => setTimeout(r, this.chunkDelayMs));
+      const data = this.files.get(req.location);
+      return { bytes: data.subarray(offset, offset + req.limit) };
+    } finally {
+      this.inflight--;
+    }
   }
 }

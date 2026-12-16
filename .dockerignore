@@ -3,3 +3,7 @@ node_modules
 .env
 .github
 test
+data
+logs
+docs
+*.sqlite*

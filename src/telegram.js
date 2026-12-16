@@ -5,52 +5,42 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import crypto from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
-import { tokens, normalize, parseFileName, formatBytes } from "./util.js";
+import { normalize, parseFileName, formatBytes } from "./util.js";
+import { LibraryStore } from "./db.js";
+import { BoundedCache } from "./cache.js";
+import { BackupManager, startHeartbeat } from "./backup.js";
+import { LEGACY_FILE, migrateLegacyJson, archiveLegacyFile, exportLegacyJson } from "./migrate.js";
+import { parseFlacHeader, FLAC_HEADER_BYTES } from "./flac.js";
 
-const REQ = 256 * 1024; // multiple of 4096 and a divisor of 1 MiB, as upload.getFile requires
-const MIMES = new Map(); // intern repeated mime strings: saves memory across 200k records
+export { songKey } from "./library.js";
+
+const MIB = 1024 * 1024;
+const FIRST_CHUNK = 256 * 1024; // small first request: playback/seek starts sooner
+
+/**
+ * Byte ranges to request from Telegram for [start, end]. upload.getFile requires a limit that divides
+ * 1 MiB and a request that never crosses a 1 MiB boundary; using offsets that are multiples of the limit
+ * guarantees both. The first request is 256 KiB, then 256 KiB steps until 1 MiB-aligned, then 1 MiB.
+ */
+export function* chunkPlan(start, end) {
+  let off = start - (start % FIRST_CHUNK);
+  let first = true;
+  while (off <= end) {
+    const limit = !first && off % MIB === 0 ? MIB : FIRST_CHUNK;
+    yield { offset: off, limit };
+    off += limit;
+    first = false;
+  }
+}
+const MIMES = new Map(); // intern repeated mime strings
 const AUDIO_EXT = /\.(flac|mp3|m4a|aac|wav|aiff?|ogg|opus|wma|alac)$/i;
 const SNAP_TAG = "teleflac-index-v1"; // caption prefix of the snapshot file kept in Saved Messages
 const CHANNELS_TAG = "teleflac-channels-v1"; // persistent channel configuration in Saved Messages
-
-const LOSSLESS_EXT = /\.(flac|wav|aiff?|alac)$/i;
-
-// Keeps vowel signs (\p{M}), which normalize() drops: "\u0915\u093f" and "\u0915\u093e" are different words.
-const keyText = (s) => String(s || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
-
-/*
- * THE DUPLICATE RULE. Two files are the same song when all three match:
- *   1. title  - ignoring case, punctuation, "(From ...)" and a trailing "- EnVy" uploader tag
- *   2. artist - the same names, in any order
- *   3. length - within LENGTH_SLACK seconds
- * Remix, Reprise, Live and similar stay in the title, so those versions are kept.
- * A file with no length or title only matches a file with the same name and size.
- */
-const LENGTH_SLACK = 2;
-const cleanTitle = (s) => String(s || "")
-  .replace(/[([]\s*from\b(?:[^()[\]]|\([^()]*\))*[)\]]/gi, " ")
-  .replace(/\s*-\s*envy\s*$/i, "");
-const cleanArtist = (s) => String(s || "").split(/[,;&/]/).map(keyText).filter(Boolean).sort();
-
-export function songKey(r) {
-  const title = keyText(cleanTitle(r.title));
-  const parts = r.duration && title
-    ? ["t", title, cleanArtist(r.artist)]
-    : ["f", r.fileName || r.id, r.size];
-  return crypto.createHash("md5").update(JSON.stringify(parts)).digest("base64"); // short, to save memory
-}
-
-const sameLength = (a, b) => Math.abs((a.duration || 0) - (b.duration || 0)) <= LENGTH_SLACK;
-
-/** Lossless beats lossy, then the bigger file wins. */
-const isBetter = (a, b) => {
-  const la = LOSSLESS_EXT.test(a.fileName) || /flac|wav|aiff/.test(a.mime);
-  const lb = LOSSLESS_EXT.test(b.fileName) || /flac|wav|aiff/.test(b.mime);
-  return la !== lb ? la : (a.size || 0) > (b.size || 0);
-};
+const INDEX_BATCH = 500; // records per SQLite transaction while scanning
+/** Seconds Telegram asks us to wait (FLOOD_WAIT_X), or 0. */
+const floodSeconds = (e) => Number(e?.seconds) || Number(/FLOOD_WAIT_(\d+)/.exec(e?.errorMessage || e?.message || "")?.[1]) || 0;
 
 const EVENT_LABELS = {
   unhandled_rejection: "Unhandled Error",
@@ -186,95 +176,45 @@ const logProgress = (label, current, total, extra = "") => {
 process.on("unhandledRejection", (e) => logEvent("unhandled_rejection", { error: e?.message || e }, true));
 
 
-/**
- * Read the records array from the cache without materializing the full JSON document.
- * Each record is parsed independently; only the small metadata suffix is buffered.
- * The cache writer deliberately keeps "records" as the first property.
- */
-async function forEachCachedRecord(file, onRecord) {
-  const marker = '{"records":[';
-  let prefix = "";
-  let inArray = false;
-  let item = "";
-  let objectDepth = 0;
-  let arrayDepth = 0;
-  let inString = false;
-  let escaped = false;
-  let tail = "";
-  let finished = false;
-
-  for await (const chunk of fs.createReadStream(file, { encoding: "utf8" })) {
-    for (let i = 0; i < chunk.length; i++) {
-      const ch = chunk[i];
-      if (!inArray) {
-        prefix += ch;
-        if (!marker.startsWith(prefix)) throw new Error("Unsupported or invalid index cache format");
-        if (prefix === marker) inArray = true;
-        continue;
-      }
-      if (finished) {
-        tail += ch;
-        continue;
-      }
-      if (!item) {
-        if (/\s/.test(ch) || ch === ",") continue;
-        if (ch === "]") {
-          finished = true;
-          continue;
-        }
-        if (ch !== "{") throw new Error("Invalid index cache record");
-        item = ch;
-        objectDepth = 1;
-        arrayDepth = 0;
-        inString = false;
-        escaped = false;
-        continue;
-      }
-
-      item += ch;
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') inString = true;
-      else if (ch === "{") objectDepth++;
-      else if (ch === "}") objectDepth--;
-      else if (ch === "[") arrayDepth++;
-      else if (ch === "]") arrayDepth--;
-      if (objectDepth === 0 && arrayDepth === 0) {
-        onRecord(JSON.parse(item));
-        item = "";
-      }
-    }
-  }
-  if (!inArray || !finished || item) throw new Error("Truncated index cache");
-  return JSON.parse('{"records":[]' + tail);
-}
-
 export class TelegramSource {
-  constructor({ apiId, apiHash, session, channels, indexLimit = 0, refreshMinutes = 30, dataDir = "" }) {
-    // indexLimit 0 = no cap. dataDir caches the index on disk. With no persistent disk (Render free) it
-    // defaults to a temp folder, and the index is also saved to / restored from Telegram Saved Messages.
+  constructor({
+    apiId, apiHash, session, channels = [], indexLimit = 0, refreshMinutes = 30, dataDir = "",
+    dbPath = "", busyTimeoutMs = 5000, cacheMaxEntries = 500, messageCacheTtlMs = 600_000, searchCacheTtlMs = 300_000,
+    snapshotUpload = true, snapshotRestore = true, snapshotKeep = 2,
+    backupDir = "", backupRetention = 7, backupIntervalHours = 24, client = null,
+    streamPrefetch = 2, snapshotMinIntervalMs = 0, flacMetadata = true, metadataPerMinute = 30,
+  } = {}) {
+    // dataDir holds the SQLite database. With no persistent disk (Render free) it defaults to a temp folder,
+    // and the index is also saved to / restored from Telegram Saved Messages.
     dataDir = dataDir || path.join(os.tmpdir(), "teleflac-cache");
-    this.cfg = { apiId, apiHash, session, channels, indexLimit, refreshMinutes, dataDir };
-    this.maxId = new Map(); // peerId -> newest message id seen
+    dbPath = dbPath || path.join(dataDir, "teleflac.sqlite");
+    this.cfg = {
+      apiId, apiHash, session, channels: [...channels], indexLimit, refreshMinutes, dataDir, dbPath,
+      snapshotUpload, snapshotRestore, snapshotKeep: Math.max(1, Number(snapshotKeep) || 1),
+      backupDir: backupDir || path.join(path.dirname(dbPath), "backups"), backupRetention, backupIntervalHours,
+      streamPrefetch: Math.max(0, Math.trunc(Number(streamPrefetch) || 0)),
+      snapshotMinIntervalMs: Math.max(0, Number(snapshotMinIntervalMs) || 0),
+      flacMetadata: Boolean(flacMetadata), metadataPerMinute: Math.max(1, Number(metadataPerMinute) || 30),
+    };
     this.initialScanModes = new Map(); // peerId -> "all" | "popular"; removed after the first successful scan
     this.indexing = false;
+    this.stopping = false;
     this.scanProgress = { active: false, channel: "", pass: 0, percent: 0, checked: 0, total: 0, message: "Waiting for first scan" };
     this.snapshotSaved = false; // true once a snapshot exists in Saved Messages
-    this.snapshotRestored = false; // true when the current in-memory index was restored from Saved Messages
+    this.snapshotRestored = false; // true when the index was restored from Saved Messages on this start
     this.snapshotImportBytes = 0;
-    this.records = new Map(); // id -> record
-    this.songs = new Map(); // songKey -> ids kept under it (each a clearly different length)
-    this._bytes = 0; // combined size of all indexed songs
-    this.indexDirty = false; // true when search/get adds a record not yet saved to the snapshot
-    this.peers = new Map(); // peerId -> input entity
-    this.msgCache = new Map(); // id -> {msg, at}
-    this.liveCache = new Map(); // normalized query -> {ids, at}
+    this.snapshotVersion = -1; // store.version at the last snapshot upload
+    this.peers = new Map(); // peerId -> input entity (one per configured channel)
+    // SQLite is the source of truth; only configured (resolved) channels are visible to search.
+    this.store = new LibraryStore(dbPath, { busyTimeoutMs, activePeers: () => [...this.peers.keys()] });
+    // Bounded caches: Telegram message objects (file references expire) and Telegram search fallbacks.
+    this.msgCache = new BoundedCache({ maxEntries: cacheMaxEntries, ttlMs: messageCacheTtlMs });
+    this.liveCache = new BoundedCache({ maxEntries: cacheMaxEntries, ttlMs: searchCacheTtlMs });
+    this.backups = new BackupManager(this.store, { dir: this.cfg.backupDir, retention: backupRetention, intervalHours: backupIntervalHours, log: logEvent });
+    this.timers = [];
+    this.client = client; // injectable for tests; start() creates the real client when null
     this.ready = false;
-    this.indexedOnce = false; // true after the first full index pass, so the song count is trustworthy
+    this.indexedOnce = this.store.count > 0 || this.store.rawCount() > 0; // a persisted index is trustworthy
     this.readyPromise = new Promise((r) => (this._resolveReady = r));
   }
 
@@ -287,66 +227,96 @@ export class TelegramSource {
     ]);
   }
 
+  /** Songs visible to search (configured channels only). */
   get size() {
-    return this.records.size;
+    return this.store.count;
   }
 
   /** Combined file size of every indexed song, in bytes. */
   get totalBytes() {
-    return this._bytes;
+    return this.store.bytes;
   }
 
   /**
-   * The only way into the index, so the duplicate rule applies to scans, searches, old links and the cache.
+   * The only way into the index, so the duplicate rule applies to scans, searches, old links and imports.
    * A better copy replaces the one already indexed. Returns true only for a song that is new to the index.
    */
   addRecord(rec, replace = true) {
-    const old = this.records.get(rec.id);
-    if (old && !replace) return false;
-    const copies = this.copiesOf(rec).filter((c) => c.id !== rec.id);
-    if (copies.some((c) => !isBetter(rec, c))) return false;
-    for (const c of copies) this.removeRecord(c.id);
-    if (old) this.removeRecord(old.id);
-    const key = songKey(rec);
-    this.records.set(rec.id, rec);
-    this.songs.set(key, [...(this.songs.get(key) || []), rec.id]);
-    this._bytes += rec.size || 0;
-    this.indexDirty = true;
-    return !old && !copies.length;
+    return this.store.addRecord(rec, replace);
   }
 
   removeRecord(id) {
-    const rec = this.records.get(id);
-    if (!rec) return;
-    this.records.delete(id);
-    const key = songKey(rec);
-    const rest = (this.songs.get(key) || []).filter((i) => i !== id);
-    if (rest.length) this.songs.set(key, rest);
-    else this.songs.delete(key);
-    this._bytes -= rec.size || 0;
-    this.indexDirty = true;
+    this.store.removeRecord(id);
   }
 
   /** Indexed records that the duplicate rule says are this same song. */
   copiesOf(rec) {
-    return (this.songs.get(songKey(rec)) || []).map((id) => this.records.get(id)).filter((c) => c && String(c.peerId) === String(rec.peerId) && sameLength(c, rec));
+    return this.store.copiesOf(rec);
   }
 
   /** The indexed copy of this song (the record itself, or the duplicate that was kept). */
   keptCopy(rec) {
-    return this.records.get(rec.id) || this.copiesOf(rec)[0] || null;
+    return this.store.keptCopy(rec);
+  }
+
+  /** A visible record by id (sync; used by the manager). */
+  getRecord(id) {
+    const rec = this.store.get(id);
+    return rec && this.peers.has(String(rec.peerId)) ? rec : null;
+  }
+
+  listSongs(filters, channels = this.listChannels()) {
+    return this.store.listSongs(filters, channels);
+  }
+
+  channelStats() {
+    return this.store.channelStats();
+  }
+
+  duplicateCandidates(maxGroups) {
+    return this.store.duplicateCandidates(maxGroups);
+  }
+
+  idsByFormat(format) {
+    return this.store.idsByFormat(format);
+  }
+
+  databaseInfo() {
+    return {
+      engine: "sqlite",
+      file: path.basename(this.cfg.dbPath),
+      bytes: this.store.fileBytes(),
+      storedSongs: this.store.rawCount(),
+      lastBackup: this.backups.last,
+      backupRetention: this.backups.retention,
+      backupIntervalHours: this.backups.intervalHours,
+      flacHeadersPending: this.cfg.flacMetadata ? this.store.countPendingHeaderMetadata() : null,
+    };
+  }
+
+  backupNow() {
+    return this.backups.run("manual");
+  }
+
+  _every(ms, fn) {
+    const t = setInterval(fn, ms);
+    t.unref();
+    this.timers.push(t);
+    return t;
   }
 
   async start() {
     const { apiId, apiHash, session } = this.cfg;
-    this.client = new TelegramClient(new StringSession(session), apiId, apiHash, {
+    // Lets scripts/restore.mjs detect a running instance (including during a long startup migration).
+    if (this.cfg.dbPath !== ":memory:") this.stopHeartbeat = startHeartbeat(this.cfg.dbPath + ".heartbeat");
+    this.client = this.client || new TelegramClient(new StringSession(session), apiId, apiHash, {
       connectionRetries: 10,
       retryDelay: 2000,
       autoReconnect: true,
     });
     // The library logs idle secondary connections closing ("Disconnecting...", "connection closed") as
     // warnings. They are normal, so show errors only. Our own watchdog below reports real problems.
-    this.client.setLogLevel("error");
+    this.client.setLogLevel?.("error");
     logEvent("startup_connecting");
     await this.client.connect();
     logEvent("startup_verifying_session");
@@ -359,22 +329,78 @@ export class TelegramSource {
     for (const ref of this.cfg.channels) {
       try {
         const entity = await this.resolve(ref);
-        this.peers.set(String(entity.id), entity);
+        this.trackPeer(ref, entity);
         logEvent("channel_ready", { channel: ref, title: entity.title || entity.username || String(entity.id), peerId: String(entity.id) });
       } catch (e) { logEvent("channel_resolve_failed", { channel: ref, error: e.message }, true); }
     }
     if (!this.peers.size) logEvent("startup_no_channels", { reason: "No channels are configured; the protected manager remains available so a channel can be added." });
     logEvent("startup_checking_cache");
-    await this.restoreSnapshot(); // pulls the saved index from Saved Messages if there is no local cache
-    await this.loadCache();
+    await this.prepareIndex();
     this.ready = true;
-    logEvent("startup_ready", { channels: this.peers.size, songs: this.records.size });
+    logEvent("startup_ready", { channels: this.peers.size, songs: this.size });
     this._resolveReady();
     this.indexAll().catch(() => {});
     logEvent("refresh_scheduled", { minutes: this.cfg.refreshMinutes });
-    setInterval(() => this.indexAll().catch(() => {}),
-      this.cfg.refreshMinutes * 60_000).unref();
+    this._every(this.cfg.refreshMinutes * 60_000, () => this.indexAll().catch(() => {}));
+    this._every(60_000, () => { this.msgCache.prune(); this.liveCache.prune(); });
+    this.backups.start();
     this.startWatchdog();
+  }
+
+  /** Remember a resolved channel entity and its names. */
+  trackPeer(ref, entity) {
+    const peerId = String(entity.id);
+    this.peers.set(peerId, entity);
+    try { this.store.upsertChannel({ peerId, ref: String(ref), title: entity.title || null, username: entity.username || null }); }
+    catch (e) { logEvent("channel_metadata_save_failed", { error: e.message }, true); }
+    return peerId;
+  }
+
+  /**
+   * Make SQLite ready before the first search: restore the Saved Messages snapshot when the database is
+   * empty, then import any legacy index-v1.json (from an older version or from that snapshot).
+   */
+  async prepareIndex() {
+    const legacy = path.join(this.cfg.dataDir, LEGACY_FILE);
+    let fromSnapshot = false;
+    if (!fs.existsSync(legacy) && this.cfg.snapshotRestore && this.client && this.store.isEmpty()) {
+      fromSnapshot = await this.restoreSnapshot(legacy);
+    }
+    if (fs.existsSync(legacy)) {
+      try {
+        const result = await migrateLegacyJson(this.store, legacy, { log: logEvent });
+        if (fromSnapshot) fs.rmSync(legacy, { force: true }); // the original stays in Saved Messages
+        else {
+          const archived = archiveLegacyFile(legacy);
+          logEvent("legacy_index_archived", { file: path.basename(archived), skipped: result.skipped ? "already migrated" : undefined });
+        }
+      } catch (e) {
+        // The JSON file is kept; the next start resumes or retries. Scans still work meanwhile.
+        logEvent("legacy_migration_failed", { error: e.message, file: LEGACY_FILE }, true);
+        if (fromSnapshot) this.snapshotRestored = false;
+      }
+    }
+    for (const [peerId, mode] of Object.entries(this.store.initialScanModes())) {
+      if (this.peers.has(peerId) && !this.initialScanModes.has(peerId)) this.initialScanModes.set(peerId, mode);
+    }
+    this.indexedOnce = this.indexedOnce || this.size > 0;
+    if (this.size) logEvent("index_cache_loaded", { songs: this.size, totalBytes: this.totalBytes });
+  }
+
+  /** Stop timers, wait for a running backup, close Telegram and the database. */
+  async stop({ timeoutMs = 10_000 } = {}) {
+    if (this.stopping) return;
+    this.stopping = true;
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    this.backups.stop();
+    this.stopHeartbeat?.();
+    const withTimeout = (p) => Promise.race([p, new Promise((r) => setTimeout(r, timeoutMs).unref())]);
+    try { await withTimeout(this.backups.running || Promise.resolve()); } catch { /* logged by the backup */ }
+    try { if (this.client?.connected) await withTimeout(this.client.disconnect()); } catch { /* shutting down */ }
+    this.store.checkpointWal();
+    this.store.close();
+    logEvent("shutdown_complete");
   }
 
   /**
@@ -384,7 +410,7 @@ export class TelegramSource {
   startWatchdog() {
     let fails = 0;
     let busy = false;
-    setInterval(async () => {
+    this._every(60_000, async () => {
       if (busy) return;
       busy = true;
       try {
@@ -413,7 +439,7 @@ export class TelegramSource {
       } finally {
         busy = false;
       }
-    }, 60_000).unref();
+    });
   }
 
   listChannels() {
@@ -485,37 +511,25 @@ export class TelegramSource {
       throw new Error(`Channel configuration could not be saved: ${e.message}`);
     }
     this.peers.delete(String(peerId));
-    this.maxId.delete(String(peerId));
-    let removedSongs = 0;
-    for (const [id, rec] of this.records) {
-      if (String(rec.peerId) === String(peerId)) { this.removeRecord(id); removedSongs++; }
-    }
-    for (const id of [...this.msgCache.keys()]) if (id.startsWith(String(peerId) + "_")) this.msgCache.delete(id);
+    const removedSongs = this.store.deletePeer(peerId); // records and checkpoint
+    for (const id of [...this.msgCache.keys()]) if (String(id).startsWith(String(peerId) + "_")) this.msgCache.delete(id);
     this.liveCache.clear();
-    this.saveCache();
-    this.indexDirty = true;
-    try { await this.uploadSnapshot(); this.indexDirty = false; }
-    catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
-    logEvent("channel_removed", { channel: entry.ref, peerId, removedSongs, songs: this.records.size });
-    return { removed: true, ref: entry.ref, peerId, title: entry.title, removedSongs, indexedSongsRemaining: this.records.size };
+    await this.uploadSnapshotSafely();
+    logEvent("channel_removed", { channel: entry.ref, peerId, removedSongs, songs: this.size });
+    return { removed: true, ref: entry.ref, peerId, title: entry.title, removedSongs, indexedSongsRemaining: this.size };
   }
 
   /** Remove index entries only; Telegram messages and audio files are never deleted. */
   async deleteIndexed(ids) {
     if (this.indexing) throw new Error("Wait for the current scan to finish before changing the index.");
-    const unique = [...new Set((ids || []).map(String))];
-    let removed = 0;
-    for (const id of unique) {
-      if (this.records.has(id)) { this.removeRecord(id); removed++; }
-    }
+    const unique = [...new Set((ids || []).map(String))].filter((id) => this.getRecord(id));
+    const removed = unique.length ? this.store.removeMany(unique) : 0;
     if (removed) {
       this.liveCache.clear();
-      this.saveCache();
-      try { await this.uploadSnapshot(); this.indexDirty = false; }
-      catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
-      logEvent("index_entries_deleted", { removed, songs: this.records.size });
+      await this.uploadSnapshotSafely();
+      logEvent("index_entries_deleted", { removed, songs: this.size });
     }
-    return { removed, indexedSongsRemaining: this.records.size };
+    return { removed, indexedSongsRemaining: this.size };
   }
 
   /** Rebuild selected records from their original Telegram messages. */
@@ -524,7 +538,7 @@ export class TelegramSource {
     const unique = [...new Set((ids || []).map(String))].slice(0, 500);
     let indexed = 0, missing = 0;
     for (const id of unique) {
-      const rec = this.records.get(id);
+      const rec = this.getRecord(id);
       if (!rec) { missing++; continue; }
       const entity = this.peers.get(String(rec.peerId));
       if (!entity) { missing++; continue; }
@@ -532,20 +546,16 @@ export class TelegramSource {
         const [msg] = await this.client.getMessages(entity, { ids: [Number(rec.msgId)] });
         const fresh = this.toRecord(msg, rec.peerId);
         if (fresh && this.addRecord(fresh)) indexed++;
-        else if (fresh && this.records.has(fresh.id)) indexed++;
+        else if (fresh && this.store.has(fresh.id)) indexed++;
         else missing++;
       } catch (e) {
         logEvent("song_reindex_failed", { title: rec.title, error: e.message }, true);
         missing++;
       }
     }
-    if (indexed) {
-      this.saveCache();
-      try { await this.uploadSnapshot(); this.indexDirty = false; }
-      catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
-    }
+    if (indexed) await this.uploadSnapshotSafely();
     logEvent("songs_reindexed", { indexed, missing });
-    return { indexed, missing, indexedSongs: this.records.size };
+    return { indexed, missing, indexedSongs: this.size };
   }
 
   async addChannel(ref, initialMode = "all") {
@@ -571,6 +581,9 @@ export class TelegramSource {
       logEvent("channel_config_save_failed", { channel, error: e.message }, true);
       throw new Error(`Channel resolved but its configuration could not be saved: ${e.message}`);
     }
+    this.trackPeer(channel, entity);
+    try { if (!this.store.getCheckpoint(peerId)) this.store.setInitialScanMode(peerId, initialMode); }
+    catch (e) { logEvent("channel_metadata_save_failed", { error: e.message }, true); }
     logEvent("channel_added", { ref: channel, peerId, title: entity.title || entity.username || peerId });
     this.indexAgain = true;
     this.indexAll().catch(() => {});
@@ -622,84 +635,11 @@ export class TelegramSource {
       fileName,
       mime,
       size: Number(doc.size),
+      mediaId: doc.id != null ? String(doc.id) : undefined,
+      mediaAccessHash: doc.accessHash != null ? String(doc.accessHash) : undefined,
+      mediaDcId: doc.dcId ?? undefined,
       hay: normalize(`${audio?.title || ""} ${audio?.performer || ""} ${fileName.replace(/\.[a-z0-9]+$/i, "")}`),
     };
-  }
-
-  get cacheFile() {
-    return this.cfg.dataDir ? path.join(this.cfg.dataDir, "index-v1.json") : "";
-  }
-
-  async loadCache() {
-    if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
-    try {
-      const cacheBytes = fs.statSync(this.cacheFile).size;
-      logEvent("index_cache_load_started", { bytes: cacheBytes });
-      let totalRecords = 0;
-      let loaded = 0;
-      const j = await forEachCachedRecord(this.cacheFile, (r) => {
-        totalRecords++;
-        if (!this.peers.has(r.peerId)) return;
-        loaded++;
-        this.addRecord(r);
-      });
-      const duplicates = loaded - this.records.size;
-      const discarded = totalRecords - this.records.size;
-      for (const [peerId, mode] of Object.entries(j.initialScanModes || {})) {
-        if (this.peers.has(peerId) && ["all", "popular"].includes(mode) && !this.initialScanModes.has(peerId)) this.initialScanModes.set(peerId, mode);
-      }
-      for (const [k, v] of Object.entries(j.maxId || {})) {
-        if (this.peers.has(k)) this.maxId.set(k, v);
-      }
-      // Recompute bytes while records stream in; never trust stale totals after deduplication.
-      this.indexDirty = discarded > 0;
-      if (duplicates) logEvent("duplicates_removed", { count: duplicates, songs: this.records.size });
-      this.indexedOnce = this.records.size > 0;
-      logEvent("index_cache_loaded", { songs: this.records.size, totalBytes: this._bytes });
-    } catch (e) {
-      // Do not leave a partially restored index in memory if the cache is malformed.
-      this.records.clear();
-      this.songs.clear();
-      this.maxId.clear();
-      this._bytes = 0;
-      this.indexDirty = false;
-      this.indexedOnce = false;
-      logEvent("index_cache_load_failed", { error: e.message }, true);
-    }
-  }
-
-  saveCache() {
-    if (!this.cacheFile) return;
-    try {
-      fs.mkdirSync(this.cfg.dataDir, { recursive: true });
-      logEvent("index_cache_save_started", { songs: this.records.size });
-      const tmp = this.cacheFile + ".tmp";
-      // Written in small batches: one JSON.stringify of the whole index ran the server out of memory.
-      const fd = fs.openSync(tmp, "w");
-      try {
-        let batch = [];
-        let sep = "";
-        const flush = () => {
-          if (!batch.length) return;
-          fs.writeFileSync(fd, sep + batch.join(","));
-          sep = ",";
-          batch = [];
-        };
-        fs.writeFileSync(fd, '{"records":[');
-        for (const r of this.records.values()) {
-          batch.push(JSON.stringify(r));
-          if (batch.length === 1000) flush();
-        }
-        flush();
-        fs.writeFileSync(fd, `],"maxId":${JSON.stringify(Object.fromEntries(this.maxId))},"initialScanModes":${JSON.stringify(Object.fromEntries(this.initialScanModes))},"totalBytes":${this._bytes}}`);
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.renameSync(tmp, this.cacheFile);
-      logEvent("index_cache_saved", { songs: this.records.size, bytes: fs.statSync(this.cacheFile).size, totalBytes: this._bytes });
-    } catch (e) {
-      logEvent("index_cache_save_failed", { error: e.message }, true);
-    }
   }
 
   /** Snapshot files in Saved Messages, newest first. */
@@ -722,15 +662,17 @@ export class TelegramSource {
     return hits.sort((a, b) => b.id - a.id);
   }
 
-  /** On startup with no local cache: download the newest snapshot so loadCache() can read it. */
-  async restoreSnapshot() {
-    if (!this.cacheFile || fs.existsSync(this.cacheFile)) return;
-    const gz = this.cacheFile + ".gz";
+  /**
+   * When the database is empty: download the newest Saved Messages snapshot (v1 JSON, gzipped) to
+   * `target` so prepareIndex() can import it into SQLite. Returns true when a snapshot was restored.
+   */
+  async restoreSnapshot(target) {
+    const gz = target + ".gz";
     try {
       logEvent("snapshot_import_started");
       const [latest] = await this.findSnapshots();
-      if (!latest) { logEvent("snapshot_import_skipped", { reason: "no saved index found; a full scan will be needed" }); return; }
-      fs.mkdirSync(this.cfg.dataDir, { recursive: true });
+      if (!latest) { logEvent("snapshot_import_skipped", { reason: "no saved index found; a full scan will be needed" }); return false; }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       const total = Number(latest.media?.document?.size || 0);
       let lastPercent = 0;
       await this.client.downloadMedia(latest, {
@@ -759,26 +701,37 @@ export class TelegramSource {
           callback(null, chunk);
         },
       });
-      await pipeline(fs.createReadStream(gz), extractMeter, zlib.createGunzip(), fs.createWriteStream(this.cacheFile));
+      const partial = target + ".partial";
+      await pipeline(fs.createReadStream(gz), extractMeter, zlib.createGunzip(), fs.createWriteStream(partial));
+      fs.renameSync(partial, target);
       this.snapshotSaved = true;
       this.snapshotRestored = true;
-      this.snapshotImportBytes = fs.statSync(this.cacheFile).size;
+      this.snapshotImportBytes = fs.statSync(target).size;
       logEvent("snapshot_import_completed", { bytes: this.snapshotImportBytes });
+      return true;
     } catch (e) {
       logEvent("snapshot_import_failed", { error: e.message }, true);
-      fs.rmSync(this.cacheFile, { force: true });
+      fs.rmSync(target + ".partial", { force: true });
+      return false;
     } finally {
       fs.rmSync(gz, { force: true });
     }
   }
 
-  /** After the index is saved to disk: gzip it, send it to Saved Messages, then delete the older copies. */
+  /**
+   * Export SQLite as a v1 JSON snapshot, gzip it, send it to Saved Messages, then delete copies beyond
+   * SNAPSHOT_KEEP. The v1 format keeps snapshots restorable by older and newer TeleFLAC versions.
+   */
   async uploadSnapshot() {
-    if (!this.cacheFile || !fs.existsSync(this.cacheFile)) return;
-    const gz = this.cacheFile + ".gz";
+    if (!this.cfg.snapshotUpload || !this.client) return false;
+    const base = path.join(this.cfg.dataDir, "snapshot-export.json");
+    const gz = base + ".gz";
+    const version = this.store.version;
     try {
-      const rawBytes = fs.statSync(this.cacheFile).size;
-      logEvent("snapshot_export_started", { songs: this.records.size, bytes: rawBytes });
+      fs.mkdirSync(this.cfg.dataDir, { recursive: true });
+      const exported = await exportLegacyJson(this.store, base);
+      const rawBytes = fs.statSync(base).size;
+      logEvent("snapshot_export_started", { songs: exported.records, bytes: rawBytes });
       let compressedInput = 0;
       let lastCompressPercent = 0;
       const meter = new Transform({
@@ -792,14 +745,15 @@ export class TelegramSource {
           callback(null, chunk);
         },
       });
-      await pipeline(fs.createReadStream(this.cacheFile), meter, zlib.createGzip(), fs.createWriteStream(gz));
+      await pipeline(fs.createReadStream(base), meter, zlib.createGzip(), fs.createWriteStream(gz));
+      fs.rmSync(base, { force: true });
       const compressedBytes = fs.statSync(gz).size;
       logEvent("snapshot_export_ready", { compressedBytes });
       const old = await this.findSnapshots(); // looked up before sending, so the new copy is not in it
       let lastUploadPercent = 0;
       await this.client.sendFile("me", {
         file: gz,
-        caption: `${SNAP_TAG} ${this.records.size} songs ${new Date().toISOString()}`,
+        caption: `${SNAP_TAG} ${exported.records} songs ${new Date().toISOString()}`,
         forceDocument: true,
         progressCallback: (current, total = compressedBytes) => {
           if (!total) return;
@@ -811,39 +765,77 @@ export class TelegramSource {
         },
       });
       this.snapshotSaved = true;
-      logEvent("snapshot_uploaded", { songs: this.records.size, compressedBytes });
-      if (old.length) {
-        logEvent("old_snapshots_cleanup_started", { count: old.length });
-        await this.client.deleteMessages("me", old.map((m) => m.id), { revoke: true })
-          .then(() => logEvent("old_snapshots_deleted", { count: old.length }))
+      this.snapshotVersion = version;
+      logEvent("snapshot_uploaded", { songs: exported.records, compressedBytes });
+      const expired = old.slice(Math.max(0, this.cfg.snapshotKeep - 1)); // keep the newest N including the new one
+      if (expired.length) {
+        logEvent("old_snapshots_cleanup_started", { count: expired.length, kept: this.cfg.snapshotKeep });
+        await this.client.deleteMessages("me", expired.map((m) => m.id), { revoke: true })
+          .then(() => logEvent("old_snapshots_deleted", { count: expired.length }))
           .catch((e) => logEvent("old_snapshot_cleanup_failed", { error: e.message }, true));
       }
+      return true;
     } finally {
+      fs.rmSync(base, { force: true });
       fs.rmSync(gz, { force: true });
     }
   }
 
   /**
+   * Upload a snapshot only when the index changed since the last one, and at most once per
+   * SNAPSHOT_MIN_INTERVAL_HOURS (local backups cover restores in between). A deferred change is uploaded
+   * by the first scan after the interval. Never throws.
+   */
+  async uploadSnapshotSafely({ force = false } = {}) {
+    if (!this.cfg.snapshotUpload) return false;
+    if (!force && this.snapshotSaved && this.snapshotVersion === this.store.version) return false;
+    if (!force && this.cfg.snapshotMinIntervalMs > 0) {
+      const last = Number(this.store.getMeta("last_snapshot_upload_at")) || 0;
+      const due = last + this.cfg.snapshotMinIntervalMs;
+      if (Date.now() < due) {
+        if (this.snapshotDeferredUntil !== due) {
+          this.snapshotDeferredUntil = due;
+          logEvent("snapshot_upload_deferred", { nextAfter: new Date(due).toISOString() });
+        }
+        return false;
+      }
+    }
+    try {
+      const ok = await this.uploadSnapshot();
+      if (ok) this.store.setMeta("last_snapshot_upload_at", Date.now());
+      return ok;
+    } catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); return false; }
+  }
+
+  /**
    * Index every audio post. First run backfills the channel; later runs fetch only
    * messages newer than the last message ID saved for that channel.
-   * Popularity, views, reactions, averages and age filters are never applied.
+   * Records are written to SQLite in batched transactions; the channel checkpoint is saved only after
+   * the whole channel pass succeeds, so an interrupted scan is simply repeated.
    */
   async indexAll() {
+    if (this.stopping) return;
     if (this.indexing) { this.indexAgain = true; logEvent("index_queued", { reason: "another scan is still running" }); return; }
     this.indexing = true;
     this.indexAgain = false;
     const startedAt = Date.now();
     let added = 0;
     let checkedTotal = 0;
+    let currentPeer = null;
     this.scanProgress = { active: true, channel: "", pass: 1, percent: 0, checked: 0, total: 0, message: "Starting incremental audio scan" };
-    logEvent("index_started", { channels: this.peers.size, songs: this.records.size, mode: "incremental; new channels use their selected one-time initial mode" });
+    logEvent("index_started", { channels: this.peers.size, songs: this.size, mode: "incremental; new channels use their selected one-time initial mode" });
     try {
       const filters = [new Api.InputMessagesFilterMusic(), new Api.InputMessagesFilterDocument()];
-      for (const [peerId, entity] of this.peers) {
+      for (const [peerId, entity] of [...this.peers]) {
+        if (this.stopping) break;
         if (!this.peers.has(String(peerId))) continue;
+        currentPeer = String(peerId);
+        const live = () => !this.stopping && this.peers.has(String(peerId));
         const title = entity.title || entity.username || String(peerId);
-        const previousMaxId = Number(this.maxId.get(String(peerId)) || 0);
+        const previousMaxId = this.store.getCheckpoint(peerId);
         const initialMode = previousMaxId > 0 ? "all" : (this.initialScanModes.get(String(peerId)) || "all");
+        const popularPass = previousMaxId === 0 && initialMode === "popular";
+        this.store.setChannelStatus(peerId, "scanning", { started: true });
         let newest = previousMaxId;
         let checked = 0;
         let latestMessageId = 0;
@@ -868,19 +860,19 @@ export class TelegramSource {
           }
         };
         this.scanProgress = { active: true, channel: title, pass: 1, percent: 0, checked: 0, total: 0,
-          message: initialMode === "popular" && previousMaxId === 0 ? "Calculating average views for initial popularity filter" :
+          message: popularPass ? "Calculating average views for initial popularity filter" :
             previousMaxId ? "Checking new audio posts" : "Building initial channel index" };
         logEvent("channel_index_started", { title, mode: previousMaxId ? "new posts only; all audio" : `initial ${initialMode} import`, afterMessageId: previousMaxId });
 
         let averageViews = 0;
         let postCount = 0;
-        if (previousMaxId === 0 && initialMode === "popular") {
+        if (popularPass) {
           const counted = new Set();
           let viewTotal = 0;
           for (const filter of filters) {
-            if (!this.peers.has(String(peerId))) break;
+            if (!live()) break;
             for await (const msg of this.client.iterMessages(entity, { filter, waitTime: 0.4 })) {
-              if (!this.peers.has(String(peerId))) break;
+              if (!live()) break;
               if (!msg?.id) continue;
               newest = Math.max(newest, Number(msg.id) || 0);
               reportProgress(Number(msg.id) || 0, 1);
@@ -894,107 +886,119 @@ export class TelegramSource {
           logEvent("channel_popularity_baseline_ready", { title, audioPosts: postCount, averageViews: Math.round(averageViews), rule: "likes > 5 OR views > channel average" });
         }
 
+        // Pending records are written in one transaction per batch instead of one write per message.
+        let pending = [];
+        const flush = () => {
+          if (!pending.length) return;
+          added += this.store.addRecords(pending);
+          pending = [];
+        };
         const seen = new Set();
         for (const filter of filters) {
-          if (!this.peers.has(String(peerId))) break;
+          if (!live()) break;
           const options = { filter, waitTime: 0.4 };
           if (previousMaxId > 0) options.minId = previousMaxId;
           for await (const msg of this.client.iterMessages(entity, options)) {
-            if (!this.peers.has(String(peerId))) break;
+            if (!live()) break;
             if (!msg?.id || seen.has(msg.id)) continue;
             seen.add(msg.id);
             newest = Math.max(newest, Number(msg.id) || 0);
-            reportProgress(Number(msg.id) || 0, initialMode === "popular" && previousMaxId === 0 ? 2 : 1);
+            reportProgress(Number(msg.id) || 0, popularPass ? 2 : 1);
             const rec = this.toRecord(msg, peerId);
             if (!rec) continue;
             checked++;
             checkedTotal++;
-            if (previousMaxId === 0 && initialMode === "popular") {
+            if (popularPass) {
               const views = Math.max(0, Number(msg.views) || 0);
               const likes = (msg.reactions?.results || []).reduce((sum, reaction) => sum + Math.max(0, Number(reaction.count) || 0), 0);
               if (!(likes > 5 || views > averageViews)) continue;
               rec.views = views;
               rec.likes = likes;
             }
-            if (this.addRecord(rec)) added++;
+            pending.push(rec);
+            if (pending.length >= INDEX_BATCH) flush();
             if (checked % 100 === 0) {
-              this.scanProgress = { active: true, channel: title, pass: initialMode === "popular" && previousMaxId === 0 ? 2 : 1, percent: 0, checked, total: 0, message: "Indexing eligible audio posts" };
-              console.log(`[Scan Progress] ${title} · ${checked.toLocaleString()} audio posts checked · ${this.records.size.toLocaleString()} songs indexed`);
+              this.scanProgress = { active: true, channel: title, pass: popularPass ? 2 : 1, percent: 0, checked, total: 0, message: "Indexing eligible audio posts" };
+              console.log(`[Scan Progress] ${title} · ${checked.toLocaleString()} audio posts checked · ${(this.size + pending.length).toLocaleString()} songs indexed`);
             }
           }
         }
 
-        // If the channel was removed during this scan, do not recreate its records or checkpoint.
-        if (!this.peers.has(String(peerId))) {
-          logEvent("channel_scan_skipped_removed", { title, peerId });
+        // If the channel was removed (or the service is stopping) during this scan, do not recreate its
+        // records or checkpoint. Batches already written for a removed channel were deleted with it.
+        if (!live()) {
+          pending = [];
+          if (!this.stopping) logEvent("channel_scan_skipped_removed", { title, peerId });
+          else this.store.setChannelStatus(peerId, "idle", { error: "interrupted by shutdown" });
           continue;
         }
+        flush();
         newest = Math.max(newest, latestMessageId);
-        reportProgress(0, initialMode === "popular" && previousMaxId === 0 ? 2 : 1, true);
-        this.maxId.set(String(peerId), newest);
+        reportProgress(0, popularPass ? 2 : 1, true);
+        this.store.db.transaction(() => {
+          this.store.setCheckpoint(peerId, newest);
+          this.store.setInitialScanMode(peerId, null);
+          this.store.setChannelStatus(peerId, "idle", { succeeded: true });
+        })();
         this.initialScanModes.delete(String(peerId));
         this.indexedOnce = true;
-        this.saveCache();
         await this.saveChannels();
-        logEvent("channel_checkpoint_saved", { title, checked, songs: this.records.size, afterMessageId: newest, initialMode });
-        try {
-          await this.uploadSnapshot();
-          this.indexDirty = false;
-          logEvent("channel_checkpoint_remote_saved", { title, songs: this.records.size });
-        } catch (e) {
-          logEvent("channel_checkpoint_remote_save_failed", { title, error: e.message }, true);
-        }
-        this.scanProgress = { active: true, channel: title, pass: initialMode === "popular" && previousMaxId === 0 ? 2 : 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
-        logEvent("channel_index_completed", { title, checked, added, songs: this.records.size,
+        logEvent("channel_checkpoint_saved", { title, checked, songs: this.size, afterMessageId: newest, initialMode });
+        if (await this.uploadSnapshotSafely()) logEvent("channel_checkpoint_remote_saved", { title, songs: this.size });
+        this.scanProgress = { active: true, channel: title, pass: popularPass ? 2 : 1, percent: 100, checked, total: 0, message: "Channel scan complete" };
+        logEvent("channel_index_completed", { title, checked, added, songs: this.size,
           mode: previousMaxId ? "new posts only; all audio" : `initial ${initialMode} import`,
-          averageViews: initialMode === "popular" && previousMaxId === 0 ? Math.round(averageViews) : undefined });
+          averageViews: popularPass ? Math.round(averageViews) : undefined });
+        currentPeer = null;
       }
+      if (this.stopping) return;
       this.indexedOnce = true;
-      this.saveCache();
-      if (this.indexDirty || added > 0 || !this.snapshotSaved) {
-        try { await this.uploadSnapshot(); this.indexDirty = false; }
-        catch (e) { logEvent("snapshot_upload_failed", { error: e.message }, true); }
-      }
-      logEvent("index_completed", { added, removed: 0, checked: checkedTotal, songs: this.records.size, totalBytes: this._bytes, durationMs: Date.now() - startedAt });
+      this.store.setMeta("last_index_success_at", new Date().toISOString());
+      await this.uploadSnapshotSafely();
+      logEvent("index_completed", { added, removed: 0, checked: checkedTotal, songs: this.size, totalBytes: this.totalBytes, durationMs: Date.now() - startedAt });
       this.scanProgress = { ...this.scanProgress, active: false, percent: 100, message: "Incremental audio index complete" };
+      this.enrichHeaderMetadata(); // background; reads FLAC headers of newly indexed songs
     } catch (e) {
-      logEvent("index_failed", { songs: this.records.size, error: e.message }, true);
+      if (this.stopping) return;
+      if (currentPeer && this.store.open) {
+        try { this.store.setChannelStatus(currentPeer, "failed", { error: e.message }); } catch { /* ignore */ }
+      }
+      logEvent("index_failed", { songs: this.size, error: e.message }, true);
       this.scanProgress = { ...this.scanProgress, active: false, message: `Scan failed: ${e.message}` };
       throw e;
     } finally {
       this.indexing = false;
-      if (this.indexAgain) { this.indexAgain = false; queueMicrotask(() => this.indexAll().catch(() => {})); }
+      if (this.indexAgain && !this.stopping) { this.indexAgain = false; queueMicrotask(() => this.indexAll().catch(() => {})); }
     }
   }
 
+  /** Ranked local search, executed in SQLite (see LibraryStore.searchLocal). */
   searchLocal(q) {
-    const qt = tokens(q);
-    if (!qt.length) return [];
-    const scored = [];
-    for (const r of this.records.values()) {
-      const hit = qt.filter((t) => r.hay.includes(t)).length;
-      const strict = hit === qt.length;
-      if (!strict && hit < Math.ceil(qt.length * 0.6)) continue;
-      const titleN = normalize(r.title);
-      const score = (strict ? 100 : 0) + hit * 10 + (titleN === normalize(q) ? 50 : 0) + (qt.every((t) => titleN.includes(t)) ? 20 : 0);
-      scored.push([score, r]);
-    }
-    return scored.sort((a, b) => b[0] - a[0]).slice(0, 25).map((x) => x[1]);
+    return this.store.searchLocal(q, 25);
   }
 
-  async search(q) {
-    logEvent("search_local_started", { query: q, songs: this.records.size });
+  /**
+   * Local search, then (optionally) Telegram's own search. LastWave calls with telegramFallback: false:
+   * it gives each request 5 seconds and searches several title/artist variants per song, so a miss must
+   * answer immediately instead of waiting on Telegram.
+   */
+  async search(q, { telegramFallback = true } = {}) {
+    logEvent("search_local_started", { query: q, songs: this.size });
     let rows = this.searchLocal(q);
     if (rows.length) {
       logEvent("search_local_found", { query: q, count: rows.length });
       return rows;
     }
+    if (!telegramFallback) {
+      logEvent("search_local_not_found", { query: q, telegramSearch: "skipped for this client" });
+      return [];
+    }
     logEvent("telegram_search_started", { query: q, channels: this.peers.size });
-    // Index may be incomplete or stale: ask Telegram's own search, cached 5 min.
+    // Index may be incomplete or stale: ask Telegram's own search, cached briefly in a bounded cache.
     const key = normalize(q);
     const cached = this.liveCache.get(key);
-    if (cached && Date.now() - cached.at < 300_000) {
-      const cachedRows = cached.ids.map(i => this.records.get(i)).filter(Boolean);
+    if (cached) {
+      const cachedRows = cached.map(i => this.getRecord(i)).filter(Boolean);
       logEvent(cachedRows.length ? "search_cache_hit" : "search_cache_miss", { query: q, count: cachedRows.length });
       return cachedRows;
     }
@@ -1013,14 +1017,14 @@ export class TelegramSource {
       logEvent("telegram_search_failed", { query: q, error: e.message }, true);
       throw e;
     }
-    this.liveCache.set(key, { ids: found, at: Date.now() });
+    this.liveCache.set(key, found);
     logEvent(found.length ? "telegram_search_found" : "telegram_search_not_found", { query: q, count: found.length });
-    return found.map((i) => this.records.get(i)).filter(Boolean);
+    return found.map((i) => this.getRecord(i)).filter(Boolean);
   }
 
   /** Known record, or rebuilt from the id after a restart (ids are `<peerId>_<msgId>`). */
   async get(id) {
-    const known = this.records.get(id);
+    const known = this.getRecord(id);
     if (known || !this.ready) return known || null;
     const m = /^(-?\d+)_(\d+)$/.exec(id);
     const entity = m && this.peers.get(m[1]);
@@ -1033,70 +1037,196 @@ export class TelegramSource {
     return rec && this.keptCopy(rec);
   }
 
-  /** Fresh message each time: file references expire. Cached 10 min. */
+  /** Fresh message each time: file references expire. Cached briefly in a bounded cache. */
   async message(rec) {
-    const c = this.msgCache.get(rec.id);
-    if (c && Date.now() - c.at < 600_000) return c.msg;
+    const cached = this.msgCache.get(rec.id);
+    if (cached) return cached;
     let msg;
     try {
-      [msg] = await this.client.getMessages(this.peers.get(rec.peerId), { ids: [rec.msgId] });
+      [msg] = await this.client.getMessages(this.peers.get(String(rec.peerId)), { ids: [Number(rec.msgId)] });
       if (!msg?.media) throw new Error("Telegram message no longer contains audio");
     } catch (e) {
       logEvent("stream_message_failed", { title: rec.title, error: e.message }, true);
       throw e;
     }
     logEvent("stream_message_loaded", { title: rec.title, size: rec.size });
-    this.msgCache.set(rec.id, { msg, at: Date.now() });
+    this.msgCache.set(rec.id, msg);
     return msg;
   }
 
-  /** Inclusive byte range [start, end] of the original file, no transcoding. */
-  async *stream(id, start, end) {
-    const rec = this.records.get(id);
-    if (!rec) return;
-    const msg = await this.message(rec);
-    const info = utils.getFileInfo(msg.media);
-    let sender = await this.client.getSender(info.dcId);
-    let off = start - (start % REQ);
-    while (off <= end) {
-      let res;
-      let lastError;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          res = await this.client.invokeWithSender(
-            new Api.upload.GetFile({ location: info.location, offset: bigInt(off), limit: REQ }), sender);
-          lastError = null;
-          break;
-        } catch (e) {
-          lastError = e;
-          if (e.newDc) {
-            logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
-            try { sender = await this.client.getSender(e.newDc); }
-            catch (senderError) { lastError = senderError; }
-          } else if (attempt < 3) {
-            logEvent("telegram_file_chunk_retry", { title: rec.title, offset: off, attempt, error: e.message });
-            await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
-            try {
-              if (!this.client.connected) await this.client.connect();
-              sender = await this.client.getSender(info.dcId);
-            } catch (reconnectError) {
-              lastError = reconnectError;
+  /** Telegram file location for a message (overridable in tests). */
+  fileInfo(msg) {
+    return utils.getFileInfo(msg.media);
+  }
+
+  /**
+   * Read the first 64 KiB of each FLAC once (a single Telegram request) to fill sample rate, bit depth and
+   * album, which Telegram's metadata lacks. Runs in the background, rate-limited by METADATA_RATE_PER_MINUTE.
+   * Only the parsed values are stored. Files that fail stay pending and are retried after the next scan.
+   */
+  enrichHeaderMetadata() {
+    if (!this.cfg.flacMetadata || this.stopping) return Promise.resolve();
+    if (!this.enriching) {
+      this.enriching = this._enrichHeaderMetadata()
+        .catch((e) => { if (!this.stopping) logEvent("flac_metadata_failed", { error: e.message }, true); })
+        .finally(() => { this.enriching = null; });
+    }
+    return this.enriching;
+  }
+
+  /**
+   * Read a FLAC's header now (if the background job has not yet) so its real bit depth / sample rate can
+   * answer a quality-specific request. Waits at most timeoutMs; the read still completes and is stored
+   * if it takes longer. Returns the (possibly updated) record.
+   */
+  async ensureHeaderMetadata(rec, timeoutMs = 2500) {
+    if (!this.cfg.flacMetadata || !rec || rec.metaCheckedAt != null) return rec;
+    if (!/\.flac$/i.test(rec.fileName || "") && !/flac/i.test(rec.mime || "")) return rec;
+    this.headerReads ||= new Map();
+    let pending = this.headerReads.get(rec.id);
+    if (!pending) {
+      pending = (async () => {
+        const msg = await this.message(rec); // cached: the stream that usually follows reuses it
+        const info = this.fileInfo(msg);
+        const ctx = { sender: await this.client.getSender(info.dcId) };
+        const bytes = await this.fetchChunk(rec, info, ctx, { offset: 0, limit: FLAC_HEADER_BYTES });
+        if (!this.stopping) this.store.setHeaderMetadata(rec.id, parseFlacHeader(Buffer.from(bytes || [])));
+      })().catch((e) => logEvent("flac_header_read_failed", { title: rec.title, error: e.message }, true))
+        .finally(() => this.headerReads.delete(rec.id));
+      this.headerReads.set(rec.id, pending);
+    }
+    await Promise.race([pending, this._sleep(timeoutMs)]);
+    return this.getRecord(rec.id) || rec;
+  }
+
+  _sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async _enrichHeaderMetadata() {
+    const pending = this.store.countPendingHeaderMetadata();
+    if (!pending) return;
+    logEvent("flac_metadata_started", { pending, perMinute: this.cfg.metadataPerMinute });
+    const gap = 60_000 / this.cfg.metadataPerMinute;
+    let after = 0, checked = 0, updated = 0, failures = 0;
+    while (!this.stopping) {
+      const { recs, lastRid } = this.store.pendingHeaderMetadata(50, after);
+      if (!recs.length) break;
+      after = lastRid;
+      const byPeer = new Map();
+      for (const r of recs) byPeer.set(String(r.peerId), [...(byPeer.get(String(r.peerId)) || []), r]);
+      for (const [peerId, list] of byPeer) {
+        const entity = this.peers.get(peerId);
+        if (!entity || this.stopping) continue;
+        let messages;
+        for (;;) {
+          try { messages = await this.client.getMessages(entity, { ids: list.map((r) => Number(r.msgId)) }); break; }
+          catch (e) {
+            const wait = floodSeconds(e);
+            if (!wait) throw e;
+            logEvent("telegram_flood_wait", { seconds: wait, task: "FLAC header metadata" });
+            await this._sleep(wait * 1000);
+            if (this.stopping) return;
+          }
+        }
+        for (let i = 0; i < list.length && !this.stopping; i++) {
+          const rec = list[i];
+          const msg = messages?.[i];
+          if (!msg?.media) { this.store.setHeaderMetadata(rec.id, null); checked++; continue; } // message gone
+          try {
+            const info = this.fileInfo(msg);
+            const ctx = { sender: await this.client.getSender(info.dcId) };
+            const bytes = await this.fetchChunk(rec, info, ctx, { offset: 0, limit: FLAC_HEADER_BYTES });
+            const header = parseFlacHeader(Buffer.from(bytes || []));
+            if (this.stopping) return;
+            this.store.setHeaderMetadata(rec.id, header);
+            checked++;
+            if (header) updated++;
+            failures = 0;
+            if (checked % 100 === 0) logEvent("flac_metadata_progress", { checked, updated, remaining: this.store.countPendingHeaderMetadata() });
+          } catch (e) {
+            const wait = floodSeconds(e);
+            if (wait) {
+              logEvent("telegram_flood_wait", { seconds: wait, task: "FLAC header metadata" });
+              await this._sleep(wait * 1000);
+              i--; // retry this file
+              continue;
             }
+            if (++failures >= 5) {
+              logEvent("flac_metadata_paused", { reason: "5 files in a row failed; retrying after the next scan", error: e.message }, true);
+              return;
+            }
+          }
+          await this._sleep(gap);
+        }
+      }
+    }
+    if (!this.stopping) logEvent("flac_metadata_completed", { checked, updated, remaining: this.store.countPendingHeaderMetadata() });
+  }
+
+  /** One Telegram file chunk, with DC migration and retries. ctx.sender is shared by a stream's requests. */
+  async fetchChunk(rec, info, ctx, { offset, limit }) {
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await this.client.invokeWithSender(
+          new Api.upload.GetFile({ location: info.location, offset: bigInt(offset), limit }), ctx.sender);
+        return res.bytes;
+      } catch (e) {
+        lastError = e;
+        if (e.newDc) {
+          logEvent("telegram_file_dc_changed", { title: rec.title, dc: e.newDc });
+          try { ctx.sender = await this.client.getSender(e.newDc); } catch (senderError) { lastError = senderError; }
+        } else if (attempt < 3) {
+          logEvent("telegram_file_chunk_retry", { title: rec.title, offset, attempt, error: e.message });
+          await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+          try {
+            if (!this.client.connected) await this.client.connect();
+            ctx.sender = await this.client.getSender(info.dcId);
+          } catch (reconnectError) {
+            lastError = reconnectError;
           }
         }
       }
-      if (lastError) {
-        logEvent("telegram_file_chunk_failed", { title: rec.title, offset: off, error: lastError.message }, true);
-        this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
-        throw lastError;
-      }
-      const buf = res.bytes;
+    }
+    logEvent("telegram_file_chunk_failed", { title: rec.title, offset, error: lastError.message }, true);
+    this.msgCache.delete(rec.id); // stale file reference: next request refetches the message
+    throw lastError;
+  }
+
+  /**
+   * Inclusive byte range [start, end] of the original file, no transcoding and nothing stored locally.
+   * Up to STREAM_PREFETCH requests are fetched ahead while the current chunk is sent, so throughput is
+   * not limited to one Telegram round trip per chunk. Memory per stream is bounded by (1 + prefetch) MiB.
+   */
+  async *stream(id, start, end) {
+    const rec = this.getRecord(id);
+    if (!rec) return;
+    const msg = await this.message(rec);
+    const info = this.fileInfo(msg);
+    const ctx = { sender: await this.client.getSender(info.dcId) };
+    const last = rec.size > 0 ? Math.min(end, rec.size - 1) : end;
+    const plan = chunkPlan(start, last);
+    const depth = 1 + Math.max(0, this.cfg.streamPrefetch);
+    const inflight = [];
+    const launch = () => {
+      const next = plan.next();
+      if (next.done) return false;
+      const promise = this.fetchChunk(rec, info, ctx, next.value);
+      promise.catch(() => {}); // handled when awaited; avoids unhandled rejections if the client leaves early
+      inflight.push({ ...next.value, promise });
+      return true;
+    };
+    while (inflight.length < depth && launch());
+    while (inflight.length) {
+      const { offset, limit, promise } = inflight.shift();
+      const buf = await promise;
       if (!buf?.length) return;
-      const from = Math.max(start - off, 0);
-      const to = Math.min(end - off + 1, buf.length);
+      launch(); // keep the pipeline full while this chunk is written to the client
+      const from = Math.max(start - offset, 0);
+      const to = Math.min(end - offset + 1, buf.length);
       if (to > from) yield buf.subarray(from, to);
-      if (buf.length < REQ) return;
-      off += REQ;
+      if (buf.length < limit) return;
     }
   }
 }

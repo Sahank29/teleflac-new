@@ -6,6 +6,7 @@ import { TelegramSource } from "../src/telegram.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeLegacyIndex } from "./helpers.mjs";
 
 const DATA = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
 const rec = { id: "123_7", title: "Midnight Signal", artist: "Example Artist", duration: 10, fileName: "01 - Example Artist - Midnight Signal.flac", mime: "audio/flac", size: DATA.length };
@@ -67,11 +68,11 @@ test("answers 503 + Retry-After instead of an empty result while Telegram is sti
 });
 
 
-test("total size is persisted, restored, and handles replaced records", async () => {
+test("total size is persisted in SQLite, restored after restart, and handles replaced records", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "teleflac-test-"));
-  const make = () => {
-    const s = new TelegramSource({ channels: [], dataDir });
-    s.peers.set("1", {});
+  const make = (withPeer = true) => {
+    const s = new TelegramSource({ channels: [], dataDir, backupIntervalHours: 0 });
+    if (withPeer) s.peers.set("1", {});
     return s;
   };
   const a = make();
@@ -80,21 +81,14 @@ test("total size is persisted, restored, and handles replaced records", async ()
   a.addRecord({ id: "1_2", peerId: "1", size: 70 });
   a.addRecord({ id: "1_1", peerId: "1", size: 999 }, false);
   assert.equal(a.totalBytes, 170);
-  a.saveCache();
-  assert.equal(JSON.parse(fs.readFileSync(a.cacheFile, "utf8")).totalBytes, 170);
+  a.store.close();
   const b = make();
-  await b.loadCache();
   assert.equal(b.size, 2);
   assert.equal(b.totalBytes, 170);
-  const old = JSON.parse(fs.readFileSync(a.cacheFile, "utf8"));
-  delete old.totalBytes;
-  fs.writeFileSync(a.cacheFile, JSON.stringify(old));
-  const c = make();
-  await c.loadCache();
-  assert.equal(c.totalBytes, 170);
-  const skipped = new TelegramSource({ channels: [], dataDir });
-  await skipped.loadCache();
+  b.store.close();
+  const skipped = make(false); // channel not configured: its records are not visible
   assert.equal(skipped.totalBytes, 0);
+  skipped.store.close();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -143,27 +137,25 @@ test("health endpoint reports ready state", async () => {
 });
 
 
-test("cache restoration streams large record arrays and preserves metadata", async () => {
+test("legacy JSON index with large record arrays is streamed into SQLite with its metadata", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "teleflac-stream-cache-"));
-  const make = () => {
-    const s = new TelegramSource({ channels: [], dataDir });
-    s.peers.set("9", {});
-    return s;
-  };
-  const writer = make();
+  const records = [];
   for (let i = 1; i <= 2500; i++) {
-    writer.addRecord({
+    records.push({
       id: "9_" + i, peerId: "9", msgId: i, title: "Track " + i,
       artist: "Test Artist", duration: 180, fileName: "track-" + i + ".flac",
       mime: "audio/flac", size: i, hay: "track " + i + " test artist",
     });
   }
-  writer.maxId.set("9", 2500);
-  writer.saveCache();
-  const restored = make();
-  await restored.loadCache();
+  writeLegacyIndex(path.join(dataDir, "index-v1.json"), records, { maxId: { 9: 2500 } });
+  const restored = new TelegramSource({ channels: [], dataDir, backupIntervalHours: 0, snapshotRestore: false });
+  restored.peers.set("9", {});
+  await restored.prepareIndex();
   assert.equal(restored.size, 2500);
   assert.equal(restored.totalBytes, 2500 * 2501 / 2);
-  assert.equal(restored.maxId.get("9"), 2500);
+  assert.equal(restored.store.getCheckpoint("9"), 2500);
+  assert.equal(fs.existsSync(path.join(dataDir, "index-v1.json")), false, "migrated JSON is archived, not left in place");
+  assert.ok(fs.readdirSync(dataDir).some((f) => f.startsWith("index-v1.json.migrated-")), "original JSON is kept");
+  restored.store.close();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
